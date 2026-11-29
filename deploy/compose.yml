@@ -1,0 +1,52 @@
+# Second Brain stack.
+#
+# Services that keep data on the encrypted volume (DATA_ROOT) use long-syntax bind mounts with
+# create_host_path: false. If the volume is not mounted, the bind source does not exist and Docker
+# refuses to start the container instead of creating an empty directory on the bare mountpoint.
+# Start these services with scripts/unlock_data_volume.sh, which checks the mount first.
+#
+# Ollama keeps its (public) models outside the encrypted volume so it works without an unlock.
+
+name: secondbrain
+
+services:
+
+  postgres:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    # POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD come from the env file on the encrypted
+    # volume. Not required at parse time, so Ollama can be managed while the volume is locked;
+    # the postgres image refuses to initialise without POSTGRES_PASSWORD.
+    env_file:
+      - path: ${DATA_ROOT:-/srv/secondbrain}/config/.env
+        required: false
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - type: bind
+        source: ${DATA_ROOT:-/srv/secondbrain}/postgres
+        target: /var/lib/postgresql
+        bind:
+          create_host_path: false
+    networks:
+      - secondbrain
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: ${OLLAMA_HOST:-0.0.0.0}
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - type: bind
+        source: ${OLLAMA_MODELS_DIR:-/srv/ollama/models}
+        target: /root/.ollama
+        bind:
+          create_host_path: false
+    networks:
+      - secondbrain
+
+networks:
+  secondbrain:
+    external: true
