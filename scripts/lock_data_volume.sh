@@ -17,7 +17,7 @@ if mountpoint -q "${MOUNT_POINT}"; then
     in_use="$(containers_using_mount)"
     if [[ -n ${in_use} ]]; then
         log "Stopping containers that use ${MOUNT_POINT}:"
-        printf '      %s\n' ${in_use}
+        printf '      %s\n' "${in_use//$'\n'/$'\n'      }"
         # shellcheck disable=SC2086 # one container name per word
         docker stop ${in_use} >/dev/null
     fi

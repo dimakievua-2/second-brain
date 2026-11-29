@@ -49,4 +49,4 @@ services:
 
 networks:
   secondbrain:
-    external: true
+    name: secondbrain
