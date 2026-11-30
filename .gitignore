@@ -37,7 +37,7 @@ audit-*.txt
 .idea/
 .vscode/
 
-# Private: lives in ~/Documents/config/secondbrain-private
+# Private: docs, agent config and local notes (kept outside this repo)
 private
 CLAUDE.md
 CLAUDE.local.md

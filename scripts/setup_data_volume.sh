@@ -191,9 +191,14 @@ Done.
                  gpg-ownertrust.txt, gpg-revocation.rev
 
 Next:
-  1. Copy ${BACKUP_DIR} to an offline USB stick, check that the copy is readable,
-     then remove the local copy:  shred -u ${BACKUP_DIR}/* && rmdir ${BACKUP_DIR}
-  2. Write down both passphrases offline. Without them the volume and files are unreadable.
+  1. Copy ${BACKUP_DIR} to an offline USB stick, verify the copy
+     (e.g. compare: cd ${BACKUP_DIR} && sha256sum * ; then the same on the stick),
+     then delete the local copy:  rm -r ${BACKUP_DIR}
+     (On an SSD, deleting or shredding does not reliably erase the data. That is acceptable
+     here: the LUKS header backup and the GPG secret key are useless without their strong
+     passphrases.)
+  2. Write down both passphrases offline. Without them the volume and files are unreadable,
+     and the LUKS and GPG backups are useless.
   3. Put the stack's env file at ${MOUNT_POINT}/config/.env (mode 600).
   4. After every reboot: sudo scripts/unlock_data_volume.sh
 EOF
