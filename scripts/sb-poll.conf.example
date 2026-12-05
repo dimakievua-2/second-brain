@@ -1,0 +1,36 @@
+# Config for the task poller (sb-poll.sh, sb-poll-loop.sh, sb-gh-token.sh).
+# Copy to ~/.config/sb-poller/sb-poll.conf of the agent user, chmod 600, fill in. Sourced by bash.
+
+# GitHub logins. Only comments and the `approved` label by OWNER_LOGIN count.
+OWNER_LOGIN="<your-github-login>"
+AGENT_LOGIN="<app-slug>[bot]"
+AGENT_EMAIL="<app-user-id>+<app-slug>[bot]@users.noreply.github.com"
+
+# Repos as owner/name. Only PRIVATE_REPO is polled; PUBLIC_REPO receives code branches and PRs.
+PRIVATE_REPO="<owner>/<private-repo>"
+PUBLIC_REPO="<owner>/<public-repo>"
+
+# GitHub App (Contents, Pull requests, Issues: read & write; Metadata: read; nothing else).
+APP_ID="<app-id>"
+APP_INSTALLATION_ID="<installation-id>"
+APP_KEY_FILE="$HOME/.config/sb-poller/app.pem"
+APP_REPOS="<private-repo> <public-repo>"   # token is limited to these repo names
+
+# Claude Code token from `claude setup-token` (file mode 600).
+CLAUDE_TOKEN_FILE="$HOME/.config/sb-poller/claude-token"
+#CLAUDE_BIN="$HOME/.local/bin/claude"
+
+# Paths (defaults shown).
+#SB_MAIN="$HOME/sb/main"
+#SB_MAIN_PUBLIC="$SB_MAIN/public"     # main checkout of PUBLIC_REPO (scripts come from here)
+#SB_MAIN_PRIVATE="$SB_MAIN/private"   # main checkout of PRIVATE_REPO (claude/, CLAUDE.md come from here)
+#SB_WORK="$HOME/sb/work"        # per-task work dirs and bare mirrors
+#SB_STATE_DIR="$HOME/.local/state/sb-poller"
+#PUBLIC_DENYLIST="$HOME/.config/sb-poller/public-denylist"   # one fixed string per line, never in a repo
+
+# Limits (defaults shown).
+#PLAN_TIMEOUT=20m
+#EXECUTE_TIMEOUT=60m
+#SB_POLL_INTERVAL=300
+# 1 = execute runs may change only docs in the private repo (until Claude runs as a separate user).
+#EXECUTE_DOCS_ONLY=1
