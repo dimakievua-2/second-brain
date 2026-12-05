@@ -1,0 +1,612 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/sb-poll.sh and scripts/sb-gh-token.sh.
+# Real git with local bare repos as "GitHub"; fake `gh` (fixtures + call log) and fake `claude` on PATH.
+# Run: bash tests/scripts/test_sb_poll.sh   (needs git, jq, openssl, flock; no network, no Docker)
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+POLL="${ROOT}/scripts/sb-poll.sh"
+PASS=0
+FAIL=0
+T=""
+
+ok() {
+    PASS=$((PASS + 1))
+    printf 'ok   %s\n' "$1"
+}
+bad() {
+    FAIL=$((FAIL + 1))
+    printf 'FAIL %s\n' "$1"
+    [[ -f $T/last.log ]] && sed 's/^/     | /' "$T/last.log"
+}
+check() { # name command...
+    local name=$1
+    shift
+    if "$@"; then ok "$name"; else bad "$name"; fi
+}
+log_has() { grep -qE -- "$1" "$T/last.log"; }
+log_lacks() { ! grep -qE -- "$1" "$T/last.log"; }
+calls_have() { grep -qE -- "$1" "$T/gh/calls.log"; }
+bodies_have() { grep -qF -- "$1" "$T/gh/bodies.log"; }
+claude_runs() { [[ "$(wc -l <"$T/claude-calls.log")" -eq $1 ]]; }
+key() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+fixture() { printf '%s\n' "$2" >"$T/gh/get/$(key "$1").json"; }
+state() { jq -r "$2" "$T/state/tasks/$1.json"; }
+remote_head() { git -C "$T/remote-private.git" rev-parse "refs/heads/$1" 2>/dev/null; }
+poll() { SB_POLL_CONF="$T/conf" PATH="$T/bin:$PATH" bash "${POLL}" >"$T/last.log" 2>&1; }
+
+# Minimal headless settings with the deny rules sb-poll.sh requires before it starts Claude.
+settings_fixture() {
+    jq -n '{permissions: {deny: ["Bash(git *)", "Bash(uv *)", "Bash(python *)", "Bash(python3 *)",
+        "Bash(sudo *)", "Bash(curl *)", "Bash(gh *)", "Bash(bash *)", "Bash(sh *)", "Read(//proc/**)",
+        "Read(~/.config/sb-poller/**)"]}}'
+}
+
+setup() {
+    T="$(mktemp -d)"
+    mkdir -p "$T/bin" "$T/gh/get" "$T/gh/resp" "$T/gh/fail" "$T/main" "$T/state"
+    : >"$T/gh/calls.log"
+    : >"$T/gh/bodies.log"
+    : >"$T/claude-calls.log"
+    echo plan >"$T/claude-mode"
+    echo 0 >"$T/gh/counter"
+    printf 'fake-claude-token\n' >"$T/claude-token"
+
+    # --- "GitHub" repos
+    git init -q --bare -b main "$T/remote-private.git"
+    git init -q --bare -b main "$T/remote-public.git"
+    git clone -q "$T/remote-private.git" "$T/arch" 2>/dev/null
+    (
+        cd "$T/arch" || exit 1
+        git config user.name Architect && git config user.email arch@example.invalid
+        mkdir -p docs/tasks claude/headless
+        echo '# Tasks' >docs/tasks/README.md
+        settings_fixture >claude/headless/settings-plan.json
+        settings_fixture >claude/headless/settings-execute.json
+        echo '# rules' >CLAUDE.md
+        git add -A && git commit -qm init && git push -q origin main
+    )
+    git clone -q "$T/remote-public.git" "$T/pubseed" 2>/dev/null
+    (
+        cd "$T/pubseed" || exit 1
+        git config user.name Owner && git config user.email owner@example.invalid
+        printf 'private\nCLAUDE.md\n.claude\n' >.gitignore
+        echo '# code' >README.md
+        git add -A && git commit -qm init && git push -q origin main
+    )
+    git clone -q "$T/remote-private.git" "$T/main/private"
+
+    cat >"$T/conf" <<EOF
+OWNER_LOGIN=owner
+AGENT_LOGIN='agent-app[bot]'
+AGENT_EMAIL=agent@example.invalid
+PRIVATE_REPO=o/priv
+PUBLIC_REPO=o/pub
+PRIVATE_URL=$T/remote-private.git
+PUBLIC_URL=$T/remote-public.git
+SB_MAIN_PRIVATE=$T/main/private
+SB_WORK=$T/work
+SB_STATE_DIR=$T/state
+SB_TOKEN_CMD=$T/bin/token
+CLAUDE_BIN=$T/bin/claude
+CLAUDE_TOKEN_FILE=$T/claude-token
+PUBLIC_DENYLIST=$T/denylist
+EXECUTE_DOCS_ONLY=1
+EOF
+    printf '#!/bin/sh\necho fake-gh-token\n' >"$T/bin/token"
+    fixture "repos/o/priv/labels?per_page=100" '[{"name":"approved"},{"name":"done"},{"name":"blocked"},{"name":"needs-architect"}]'
+
+
+    # --- fake gh: GET -> fixture file, other methods -> logged, canned response
+    cat >"$T/bin/gh" <<EOF
+#!/usr/bin/env bash
+D="$T/gh"
+EOF
+    cat >>"$T/bin/gh" <<'EOF'
+method=GET path="" jqf="" inp="" fields=()
+while (($#)); do
+    case $1 in
+    api | --paginate) ;;
+    -X | --method) method=$2; shift ;;
+    --input) inp=$2; shift ;;
+    --jq | -q) jqf=$2; shift ;;
+    -H) shift ;;
+    -f | -F | --field | --raw-field) fields+=("$2"); shift ;;
+    *) path=$1 ;;
+    esac
+    shift
+done
+printf '%s %s %s\n' "$method" "$path" "${fields[*]:-}" >>"$D/calls.log"
+key=$(printf '%s' "$path" | tr -c 'A-Za-z0-9._-' '_')
+[[ $inp == - ]] && { cat; echo; } >>"$D/bodies.log"
+[[ -f $D/fail/${method}_$key ]] && { echo "fake gh: injected failure" >&2; exit 1; }
+if [[ $method == GET ]]; then
+    f="$D/get/$key.json"
+    [[ -f $f ]] || { echo "fake gh: no fixture for $path" >&2; exit 1; }
+else
+    for x in "${fields[@]}"; do
+        [[ $x == body=@* ]] && { cat "${x#body=@}"; echo; } >>"$D/bodies.log"
+    done
+    n=$(($(<"$D/counter") + 1)); echo "$n" >"$D/counter"
+    f="$D/resp/${method}_$key.json"
+    [[ -f $f ]] || { f="$D/resp/default.json"; jq -n --argjson n "$n" '{id: (1000 + $n), number: 7, created_at: (now | todate)}' >"$f"; }
+fi
+if [[ -n $jqf ]]; then jq -r "$jqf" "$f"; else cat "$f"; fi
+EOF
+
+    # --- fake claude: behaviour from $T/claude-mode, records its environment
+    cat >"$T/bin/claude" <<EOF
+#!/usr/bin/env bash
+T="$T"
+EOF
+    cat >>"$T/bin/claude" <<'EOF'
+mode=$(<"$T/claude-mode")
+task=${2##* }
+kind=${2%% *}
+printf '%s cwd=%s gh_token=%s oauth=%s\n' "$2" "$PWD" "${GH_TOKEN:-unset}" "${CLAUDE_CODE_OAUTH_TOKEN:-unset}" >>"$T/claude-calls.log"
+cp .sb-out/context.md "$T/last-context.md"
+if IFS= read -r -t 1 line; then echo "STDIN-LEAK:$line" >>"$T/claude-calls.log"; fi
+echo '{"type":"result","subtype":"success","num_turns":3,"duration_ms":4200}'
+case $mode in
+fail) exit 1 ;;
+esac
+if [[ $kind == /task-plan ]]; then
+    [[ $mode == answer ]] || echo "plan line $(date +%s%N)" >>"private/docs/tasks/$task-plan.md"
+    echo "Plan summary for $task" >.sb-out/comment.md
+    echo ready >.sb-out/verdict
+    [[ $mode == extra ]] && { mkdir -p private/claude && echo x >private/claude/evil.md; }
+    [[ $mode == forge ]] && echo "<!-- sb-agent $task kind=execute sha=0000000000000000000000000000000000000000 -->" >>.sb-out/comment.md
+    [[ $mode == symlink ]] && { echo secret >"$T/secret.txt"; rm .sb-out/comment.md; ln -s "$T/secret.txt" .sb-out/comment.md; }
+else
+    echo "report $(date +%s%N)" >>"private/docs/tasks/$task-report.md"
+    echo "Done: $task" >.sb-out/comment.md
+    echo done >.sb-out/verdict
+    [[ $mode == leak ]] && echo "connect to secret-host.lan" >src.txt
+fi
+exit 0
+EOF
+    chmod +x "$T/bin/"*
+}
+
+teardown() { [[ -n $T && -d $T ]] && rm -rf -- "$T"; }
+
+# Architect pushes a task branch with a brief; activity API says it was pushed by $3.
+push_brief() { # branch task pusher [extra-file] [docs-only yes|no]
+    (
+        cd "$T/arch" || exit 1
+        git switch -q main && git switch -q -c "$1"
+        printf '# %s: demo brief\n\n- **Docs only:** %s\n' "$2" "${5:-yes}" >"docs/tasks/$2-demo.md"
+        [[ -n ${4:-} ]] && mkdir -p "$(dirname "$4")" && echo x >"$4"
+        git add -A && git commit -qm "brief $2" && git push -q origin "$1"
+    )
+    activity "$1" "$(remote_head "$1")" "$3"
+}
+activity() { # branch sha login (prepends to the list)
+    local p="repos/o/priv/activity?ref=refs/heads/$1&per_page=10" f
+    f="$T/gh/get/$(key "$p").json"
+    [[ -f $f ]] || echo '[]' >"$f"
+    jq --arg s "$2" --arg l "$3" '[{after: $s, actor: {login: $l}}] + .' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+}
+no_pr() { fixture "repos/o/priv/pulls?head=o:$1&state=open&per_page=10" '[]'; }
+pr_open() { # branch labels-json
+    fixture "repos/o/priv/pulls/7" "$(jq -n --arg b "$1" --argjson l "${2:-[]}" \
+        '{number: 7, state: "open", base: {ref: "main"}, head: {ref: $b, repo: {full_name: "o/priv"}}, labels: ($l | map({name: .}))}')"
+    fixture "repos/o/priv/pulls?head=o:$1&state=open&per_page=10" '[{"number":7,"head":{"ref":"'"$1"'"}}]'
+    for p in issues/7/comments pulls/7/reviews pulls/7/comments issues/7/events; do
+        [[ -f "$T/gh/get/$(key "repos/o/priv/$p?per_page=100").json" ]] || fixture "repos/o/priv/$p?per_page=100" '[]'
+    done
+}
+add_item() { # path json-object
+    local f
+    f="$T/gh/get/$(key "repos/o/priv/$1?per_page=100").json"
+    jq --argjson o "$2" '. + [$o]' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+}
+
+# ============================================================ tests
+test_token_jwt() {
+    setup
+    openssl genrsa -out "$T/app.pem" 2048 2>/dev/null
+    printf 'APP_ID=12345\nAPP_KEY_FILE=%s\n' "$T/app.pem" >"$T/tconf"
+    local jwt hdr pl sig
+    jwt="$(SB_POLL_CONF="$T/tconf" bash "${ROOT}/scripts/sb-gh-token.sh" --jwt)"
+    IFS=. read -r hdr pl sig <<<"$jwt"
+    b64d() { local s; s="$(tr '_-' '/+' <<<"$1")"; while ((${#s} % 4)); do s+="="; done; base64 -d <<<"$s"; }
+    check "token: JWT header is RS256" [ "$(b64d "$hdr" | jq -r .alg)" = RS256 ]
+    check "token: JWT iss is the App id" [ "$(b64d "$pl" | jq -r .iss)" = 12345 ]
+    check "token: JWT lifetime <= 10 min" [ "$(b64d "$pl" | jq '.exp - .iat')" -le 600 ]
+    openssl rsa -in "$T/app.pem" -pubout -out "$T/pub.pem" 2>/dev/null
+    b64d "$sig" >"$T/sig.bin"
+    check "token: JWT signature verifies" \
+        sh -c "printf '%s' '$hdr.$pl' | openssl dgst -sha256 -verify '$T/pub.pem' -signature '$T/sig.bin' >/dev/null"
+    teardown
+}
+
+test_ignores() {
+    setup
+    (cd "$T/arch" && git switch -q -c foo/x && git commit -q --allow-empty -m x && git push -q origin foo/x)
+    poll
+    check "ignore: branch foo/x logged as ignored" log_has 'ignored branch foo/x'
+    check "ignore: no task branches" log_has 'no task branches'
+    poll
+    check "ignore: logged only once" log_lacks 'ignored branch foo/x'
+    no_pr task/T-901-nobrief
+    (cd "$T/arch" && git switch -q main && git switch -q -c task/T-901-nobrief && git commit -q --allow-empty -m x && git push -q origin task/T-901-nobrief)
+    poll
+    check "ignore: task branch without brief" log_has 'ignored branch task/T-901-nobrief: needs exactly one brief'
+    no_pr task/T-902-stranger
+    push_brief task/T-902-stranger T-902 mallory
+    poll
+    check "ignore: push by another account" log_has 'ignored push .* on task/T-902-stranger by mallory'
+    no_pr task/T-910-merged
+    (cd "$T/arch" && git switch -q main && git switch -q -c task/T-910-merged && printf '# T-910\n' >docs/tasks/T-910-old.md &&
+        git add -A && git commit -qm old && git push -q origin task/T-910-merged && git switch -q main &&
+        git merge -q --ff-only task/T-910-merged && git push -q origin main)
+    poll
+    check "ignore: branch already merged into main" log_has 'ignored branch task/T-910-merged: already merged into main'
+    check "ignore: no Claude run at all" claude_runs 0
+    teardown
+}
+
+test_full_flow() {
+    setup
+    local b=task/T-900-demo h1 h2
+    no_pr "$b"
+    push_brief "$b" T-900 owner
+    poll
+    h1="$(remote_head "$b")"
+    check "plan: Claude ran once with /task-plan" claude_runs 1
+    check "plan: command" grep -q '^/task-plan T-900 ' "$T/claude-calls.log"
+    check "plan: no GitHub token in Claude's env" grep -q 'gh_token=unset oauth=fake-claude-token' "$T/claude-calls.log"
+    check "plan: plan file pushed" git -C "$T/remote-private.git" cat-file -e "$h1:docs/tasks/T-900-plan.md"
+    check "plan: PR opened and assigned" calls_have '^POST repos/o/priv/issues/7/assignees assignees\[\]=owner'
+    check "plan: comment has marker with sha" bodies_have "<!-- sb-agent T-900 kind=plan sha=$h1 -->"
+    check "plan: phase awaiting-approval" [ "$(state T-900 .phase)" = awaiting-approval ]
+
+    pr_open "$b"
+    add_item issues/7/comments '{"id":100,"user":{"login":"agent-app[bot]","type":"Bot"},"body":"x","created_at":"2026-01-01T00:00:00Z"}'
+    poll
+    check "no change: quick exit" log_has 'T-900 no change'
+    check "no change: no Claude run" claude_runs 1
+
+    add_item issues/7/comments '{"id":101,"user":{"login":"mallory","type":"User"},"body":"MALLORY-TEXT","created_at":"2026-01-01T00:01:00Z"}'
+    poll
+    check "comment: other account ignored" log_has 'ignored comment 101 by mallory'
+    check "comment: no Claude run for it" claude_runs 1
+
+    add_item pulls/7/comments '{"id":102,"user":{"login":"owner","type":"User"},"body":"OWNER-ASK","path":"docs/x.md","line":3,"created_at":"2026-01-01T00:02:00Z"}'
+    poll
+    h2="$(remote_head "$b")"
+    check "revise: owner comment -> second plan run" claude_runs 2
+    check "revise: context has the owner comment" grep -q 'OWNER-ASK' "$T/last-context.md"
+    check "revise: context lacks the other account's text" bash -c "! grep -q MALLORY-TEXT '$T/last-context.md'"
+    check "revise: new plan sha" [ "$(state T-900 .plan_sha)" = "$h2" ]
+
+    pr_open "$b" '["approved"]'
+    add_item issues/7/events '{"id":500,"event":"labeled","label":{"name":"approved"},"actor":{"login":"mallory","type":"User"},"created_at":"2099-01-01T00:00:00Z"}'
+    poll
+    check "approve: label by other account removed" calls_have '^DELETE repos/o/priv/issues/7/labels/approved'
+    check "approve: logged" log_has 'ignored label approved \(event 500\) by mallory'
+    check "approve: no execute" claude_runs 2
+
+    add_item issues/7/events '{"id":501,"event":"labeled","label":{"name":"approved"},"actor":{"login":"owner","type":"User"},"created_at":"2099-01-01T00:01:00Z"}'
+    poll
+    check "execute: ran after owner approval" grep -q '^/task-execute T-900 ' "$T/claude-calls.log"
+    check "execute: report pushed" git -C "$T/remote-private.git" cat-file -e "$(remote_head "$b"):docs/tasks/T-900-report.md"
+    check "execute: label done" calls_have '^POST repos/o/priv/issues/7/labels labels\[\]=done'
+    check "execute: phase done" [ "$(state T-900 .phase)" = "done" ]
+    check "execute: nothing pushed to main" [ "$(git -C "$T/remote-private.git" rev-parse main)" = "$(git -C "$T/arch" rev-parse main)" ]
+    poll
+    check "done: no further run" claude_runs 3
+    teardown
+}
+
+test_review_commit_cancels_approval() {
+    setup
+    local b=task/T-903-rev
+    no_pr "$b"
+    push_brief "$b" T-903 owner
+    poll
+    pr_open "$b" '["approved"]'
+    (cd "$T/arch" && git pull -q origin "$b" && echo review >docs/tasks/T-903-review.md && git add -A && git commit -qm review && git push -q origin "$b")
+    activity "$b" "$(remote_head "$b")" owner
+    poll
+    check "review: second plan run" claude_runs 2
+    check "review: reason is review commit" grep -q 'Reason: review commit' "$T/last-context.md"
+    check "review: review file present for skill" grep -q 'T-903-review.md (present)' "$T/last-context.md"
+    check "review: approval cancelled" calls_have '^DELETE repos/o/priv/issues/7/labels/approved'
+    # shellcheck disable=SC2016  # literal backticks
+    check "review: comment says so" bodies_have 'Label `approved` removed'
+    teardown
+}
+
+test_protected_and_policy() {
+    setup
+    no_pr task/T-904-cfg
+    push_brief task/T-904-cfg T-904 owner claude/skills/x.md
+    poll
+    check "protected: blocked label" calls_have '^POST repos/o/priv/issues/7/labels labels\[\]=blocked'
+    check "protected: no Claude run" claude_runs 0
+    teardown
+
+    setup
+    no_pr task/T-905-extra
+    push_brief task/T-905-extra T-905 owner
+    local before
+    before="$(remote_head task/T-905-extra)"
+    echo extra >"$T/claude-mode"
+    poll
+    check "policy: extra file -> blocked" log_has 'T-905 blocked: Plan run rejected by the poller: plan run changed files other than'
+    check "policy: nothing pushed" [ "$(remote_head task/T-905-extra)" = "$before" ]
+    teardown
+}
+
+test_failures_lock_reconcile() {
+    setup
+    local b=task/T-906-fail
+    no_pr "$b"
+    push_brief "$b" T-906 owner
+    echo fail >"$T/claude-mode"
+    poll
+    check "fail: first failure retried" log_has 'failure 1/2'
+    poll
+    check "fail: second failure blocks" log_has 'T-906 blocked: Plan run failed twice'
+    teardown
+
+    setup
+    b=task/T-907-lock
+    no_pr "$b"
+    push_brief "$b" T-907 owner
+    mkdir -p "$T/state"
+    exec 8>"$T/state/lock"
+    flock -n 8
+    poll
+    exec 8>&-
+    check "lock: busy -> skipped" log_has 'busy, skipped'
+    check "lock: no Claude run" claude_runs 0
+
+    poll
+    pr_open "$b"
+    add_item issues/7/comments "$(jq -n --arg s "$(remote_head "$b")" '{id: 200, user: {login: "agent-app[bot]", type: "Bot"},
+        body: ("x\n<!-- sb-agent T-907 kind=plan sha=" + $s + " -->"), created_at: "2026-01-01T00:00:00Z"}')"
+    rm -f "$T/state/tasks/T-907.json"
+    poll
+    check "reconcile: state rebuilt from the PR" log_has 'T-907 reconciled from PR #7'
+    check "reconcile: no new Claude run" claude_runs 1
+    check "reconcile: phase awaiting-approval" [ "$(state T-907 .phase)" = awaiting-approval ]
+    teardown
+}
+
+test_docs_only_and_denylist() {
+    setup
+    local b=task/T-908-code
+    no_pr "$b"
+    push_brief "$b" T-908 owner "" no
+    poll
+    pr_open "$b" '["approved"]'
+    add_item issues/7/events '{"id":600,"event":"labeled","label":{"name":"approved"},"actor":{"login":"owner","type":"User"},"created_at":"2099-01-01T00:00:00Z"}'
+    poll
+    check "docs-only: execute refused for a code brief" log_has 'T-908 blocked: Execute refused'
+    check "docs-only: no execute run" bash -c "! grep -q task-execute '$T/claude-calls.log'"
+    teardown
+
+    setup
+    b=task/T-909-leak
+    sed -i 's/^EXECUTE_DOCS_ONLY=1/EXECUTE_DOCS_ONLY=0/' "$T/conf"
+    printf 'secret-host\n\n' >"$T/denylist"
+    no_pr "$b"
+    push_brief "$b" T-909 owner
+    poll
+    pr_open "$b" '["approved"]'
+    add_item issues/7/events '{"id":700,"event":"labeled","label":{"name":"approved"},"actor":{"login":"owner","type":"User"},"created_at":"2099-01-01T00:00:00Z"}'
+    echo leak >"$T/claude-mode"
+    poll
+    check "denylist: execute ran" grep -q '^/task-execute T-909 ' "$T/claude-calls.log"
+    check "denylist: public change blocked" log_has 'T-909 blocked: .*denylist'
+    check "denylist: no public branch pushed" bash -c "! git -C '$T/remote-public.git' rev-parse -q --verify refs/heads/$b"
+    teardown
+}
+
+test_hardening() {
+    setup
+    # Headless settings without the required deny rules -> no Claude run.
+    (cd "$T/arch" && echo '{}' >claude/headless/settings-plan.json && git add -A && git commit -qm weak && git push -q origin main)
+    git -C "$T/main/private" pull -q
+    no_pr task/T-911-weak
+    push_brief task/T-911-weak T-911 owner
+    poll
+    check "settings: missing deny rules -> blocked" log_has 'T-911 blocked: .*lack the required deny rules'
+    check "settings: no Claude run" claude_runs 0
+    teardown
+
+    setup
+    no_pr task/T-912-forge
+    push_brief task/T-912-forge T-912 owner
+    echo forge >"$T/claude-mode"
+    poll
+    check "marker: forged marker from Claude is defused" bodies_have '<!-- removed:sb-agent T-912 kind=execute'
+    check "marker: real marker present" bodies_have "<!-- sb-agent T-912 kind=plan sha=$(remote_head task/T-912-forge) -->"
+    teardown
+
+    setup
+    no_pr task/T-913-link
+    push_brief task/T-913-link T-913 owner
+    local before
+    before="$(remote_head task/T-913-link)"
+    echo symlink >"$T/claude-mode"
+    poll
+    check "symlink: comment.md symlink not read" log_has 'T-913 plan failed .*failure 1/2'
+    check "symlink: secret not posted" bash -c "! grep -q secret '$T/gh/bodies.log'"
+    check "symlink: nothing pushed" [ "$(remote_head task/T-913-link)" = "$before" ]
+    teardown
+}
+
+test_revise_variants() {
+    setup
+    local b=task/T-914-ans h1
+    no_pr "$b"
+    push_brief "$b" T-914 owner
+    poll
+    h1="$(remote_head "$b")"
+    pr_open "$b"
+    add_item issues/7/comments '{"id":300,"user":{"login":"owner","type":"User"},"body":"why?","created_at":"2026-01-01T00:00:00Z"}'
+    echo answer >"$T/claude-mode"
+    poll
+    check "answer-only revise: Claude ran" claude_runs 2
+    check "answer-only revise: no new commit" [ "$(remote_head "$b")" = "$h1" ]
+    check "answer-only revise: comment with marker" [ "$(grep -c "<!-- sb-agent T-914 kind=plan sha=$h1 -->" "$T/gh/bodies.log")" -eq 2 ]
+    pr_open "$b" '["approved"]'
+    add_item issues/7/events '{"id":400,"event":"labeled","label":{"name":"approved"},"actor":{"login":"owner","type":"User"},"created_at":"2000-01-01T00:00:00Z"}'
+    poll
+    check "approve: label older than the plan rejected" log_has 'ignored label approved \(event 400\) by owner: set before the latest plan'
+    teardown
+
+    setup
+    b=task/T-915-unblock
+    no_pr "$b"
+    push_brief "$b" T-915 owner
+    echo extra >"$T/claude-mode"
+    poll
+    echo plan >"$T/claude-mode"
+    pr_open "$b"
+    add_item issues/7/events '{"id":800,"event":"unlabeled","label":{"name":"blocked"},"actor":{"login":"mallory","type":"User"},"created_at":"2099-01-01T00:00:00Z"}'
+    : >"$T/gh/calls.log"
+    poll
+    check "unblock: removal by another account -> label restored" calls_have '^POST repos/o/priv/issues/7/labels labels\[\]=blocked'
+    check "unblock: no Claude run" claude_runs 1
+    add_item issues/7/events '{"id":801,"event":"unlabeled","label":{"name":"blocked"},"actor":{"login":"owner","type":"User"},"created_at":"2099-01-01T00:01:00Z"}'
+    poll
+    check "unblock: owner removal -> re-plan" claude_runs 2
+    check "unblock: plan published" log_has 'T-915 plan published'
+    teardown
+}
+
+test_recovery() {
+    setup
+    local b=task/T-916-closed
+    push_brief "$b" T-916 owner
+    no_pr "$b"
+    fixture "repos/o/priv/pulls?head=o:$b&state=closed&per_page=10" '[{"number":5,"head":{"ref":"'"$b"'"}}]'
+    poll
+    check "closed PR: not planned again" log_has 'T-916 has a closed PR'
+    check "closed PR: no Claude run" claude_runs 0
+    teardown
+
+    setup
+    b=task/T-917-intr
+    no_pr "$b"
+    push_brief "$b" T-917 owner
+    poll
+    pr_open "$b"
+    jq '.phase = "planning"' "$T/state/tasks/T-917.json" >"$T/s" && mv "$T/s" "$T/state/tasks/T-917.json"
+    poll
+    check "interrupted plan: retried, not blocked" log_has 'T-917 previous plan run was interrupted'
+    jq '.phase = "planning" | .failures = 1' "$T/state/tasks/T-917.json" >"$T/s" && mv "$T/s" "$T/state/tasks/T-917.json"
+    poll
+    check "interrupted plan twice: blocked" log_has 'T-917 blocked: The plan run was interrupted twice'
+    teardown
+
+    setup
+    b=task/T-918-adopt
+    no_pr "$b"
+    push_brief "$b" T-918 owner
+    local base plan
+    base="$(remote_head "$b")"
+    poll
+    plan="$(remote_head "$b")"
+    pr_open "$b"
+    # Simulate a crash between push and state write: the state never learned about $plan.
+    jq --arg b "$base" '.phase = "awaiting-approval" | .agent_heads = [] | .seen_head = $b | .plan_sha = null' \
+        "$T/state/tasks/T-918.json" >"$T/s" && mv "$T/s" "$T/state/tasks/T-918.json"
+    activity "$b" "$plan" 'agent-app[bot]'
+    : >"$T/gh/bodies.log"
+    poll
+    check "adopt: own plan push adopted" log_has 'T-918 adopted own push'
+    poll
+    check "adopt: replacement comment posted" bodies_have "<!-- sb-agent T-918 kind=plan sha=$plan -->"
+    check "adopt: no Claude re-run" claude_runs 1
+    (cd "$T/arch" && git pull -q origin "$b" && echo x >docs/odd.md && git add -A && git commit -qm odd && git push -q origin "$b")
+    activity "$b" "$(remote_head "$b")" 'agent-app[bot]'
+    poll
+    check "adopt: unexpected App push blocked" log_has 'T-918 blocked: Push .* by the agent App does not match'
+    teardown
+
+    setup
+    b=task/T-919-partial
+    no_pr "$b"
+    push_brief "$b" T-919 owner
+    poll
+    pr_open "$b" '["approved"]'
+    add_item issues/7/events '{"id":900,"event":"labeled","label":{"name":"approved"},"actor":{"login":"owner","type":"User"},"created_at":"2099-01-01T00:00:00Z"}'
+    : >"$T/gh/fail/POST_$(key repos/o/priv/issues/7/comments)"
+    poll
+    check "partial: report pushed" git -C "$T/remote-private.git" cat-file -e "$(remote_head "$b"):docs/tasks/T-919-report.md"
+    check "partial: failure after push blocks with the reason" log_has 'T-919 blocked: Execute run rejected by the poller: pushed, but the result comment failed'
+    teardown
+}
+
+test_second_review() {
+    setup
+    # Two tasks in one poll: Claude must not get the branch list on stdin, the loop must reach task 2.
+    no_pr task/T-920-one
+    no_pr task/T-921-two
+    push_brief task/T-920-one T-920 owner
+    push_brief task/T-921-two T-921 owner
+    poll
+    check "stdin: Claude gets no stdin" bash -c "! grep -q STDIN-LEAK '$T/claude-calls.log'"
+    check "stdin: second task reached and deferred" log_has 'T-921 plan deferred to the next poll'
+    poll
+    check "stdin: second task planned next poll" log_has 'T-921 plan published'
+    teardown
+
+    setup
+    # First plan pushed, PR creation fails -> next poll opens the PR and posts the pending comment.
+    local b=task/T-922-nopr plan
+    no_pr "$b"
+    push_brief "$b" T-922 owner
+    : >"$T/gh/fail/POST_$(key repos/o/priv/pulls)"
+    poll
+    plan="$(remote_head "$b")"
+    check "no PR: run counted as a transient failure" log_has 'T-922 plan failed .*failure 1/2'
+    rm -f "$T/gh/fail/POST_$(key repos/o/priv/pulls)"
+    pr_open "$b"
+    no_pr "$b" # the PR does not exist yet: the poller has to create it
+    : >"$T/gh/bodies.log"
+    poll
+    check "no PR: PR opened later" log_has 'T-922 opened PR #7'
+    check "no PR: pending plan comment posted" bodies_have "<!-- sb-agent T-922 kind=plan sha=$plan -->"
+    check "no PR: no second Claude run" claude_runs 1
+    teardown
+
+    setup
+    # Revise run interrupted after its cursors were saved -> the owner comment is answered on retry.
+    b=task/T-923-intr
+    no_pr "$b"
+    push_brief "$b" T-923 owner
+    poll
+    pr_open "$b"
+    add_item issues/7/comments '{"id":500,"user":{"login":"owner","type":"User"},"body":"OWNER-Q","created_at":"2026-01-01T00:00:00Z"}'
+    jq '.phase = "planning" | .cursors.issue_comment = 500
+        | .last_run.prev = {phase: "awaiting-approval", cursors: {issue_comment: 0, review: 0, review_comment: 0},
+                            unblock_event_id: null, approved_event_id: null}' \
+        "$T/state/tasks/T-923.json" >"$T/s" && mv "$T/s" "$T/state/tasks/T-923.json"
+    poll
+    check "interrupted revise: retried" log_has 'T-923 previous plan run was interrupted, will retry'
+    check "interrupted revise: Claude re-ran" claude_runs 2
+    check "interrupted revise: owner comment in context" grep -q OWNER-Q "$T/last-context.md"
+    teardown
+}
+
+test_token_jwt
+test_ignores
+test_full_flow
+test_review_commit_cancels_approval
+test_protected_and_policy
+test_failures_lock_reconcile
+test_docs_only_and_denylist
+test_hardening
+test_revise_variants
+test_recovery
+test_second_review
+
+printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
+[[ ${FAIL} -eq 0 ]]
