@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/root/sb-claude-run and sb-claude-inner. Runs as a normal user: the wrapper is
+# sourced and the root-only commands (chown, runuser, systemd-run, systemctl, pgrep) are stubbed and logged.
+# Run: bash tests/scripts/test_sb_claude_run.sh
+# shellcheck disable=SC2016  # single quotes are intended: snippets run by the sourced wrapper
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+WRAP="${ROOT}/scripts/root/sb-claude-run"
+INNER_SRC="${ROOT}/scripts/root/sb-claude-inner"
+PASS=0
+FAIL=0
+T=""
+
+ok() {
+    PASS=$((PASS + 1))
+    printf 'ok   %s\n' "$1"
+}
+bad() {
+    FAIL=$((FAIL + 1))
+    printf 'FAIL %s\n' "$1"
+    [[ -f $T/out ]] && sed 's/^/     | /' "$T/out"
+}
+check() {
+    local name=$1
+    shift
+    if "$@"; then ok "$name"; else bad "$name"; fi
+}
+calls_lack() { ! grep -qE -- "$1" "$T/calls"; }
+calls_have() { grep -qE -- "$1" "$T/calls"; }
+
+ME="$(id -un)"
+
+setup() {
+    T="$(mktemp -d)"
+    : >"$T/calls"
+    mkdir -p "$T/var/work" "$T/run" "$T/src/claude/headless" "$T/bin"
+    echo '{}' >"$T/src/claude/headless/settings-plan.json"
+    echo '{}' >"$T/src/claude/headless/settings-execute.json"
+    echo '# rules' >"$T/src/CLAUDE.md"
+    cat >"$T/conf" <<EOF
+AGENT_USER=agent
+CLAUDE_USER=sandbox
+WORK_ROOT=$T/var/work
+STEER_SOURCE=$T/src
+RUN_ROOT=$T/run/sb-claude
+CLAUDE_BIN=$T/bin/claude
+UV_BIN=$T/bin/uv
+PYTHON_DIR=$T/bin
+TOKEN_FILE=$T/token
+INNER=$T/bin/inner
+PLAN_LIMIT=1200
+EXECUTE_LIMIT=3600
+MEMORY_MAX=6G
+TASKS_MAX=512
+CPU_QUOTA=250%
+EOF
+    chmod 644 "$T/conf"
+}
+teardown() { [[ -n $T && -d $T ]] && rm -rf -- "$T"; }
+
+# Run a snippet with the wrapper sourced, stubs in place and the test config loaded.
+# The snippet's exit code is returned; stdout/stderr go to $T/out.
+wrap() { # snippet
+    T="$T" WRAP="${WRAP}" ME="${ME}" bash -c '
+        set -euo pipefail
+        source "$WRAP"
+        WRAPPER_CONF="$T/conf"; CONF_OWNER_UID=$(id -u); LOCK_FILE="$T/lock"
+        PGREP_FILE="$T/pgrep"
+        chown() { echo "chown $*" >>"$T/calls"; echo "${4%%:*}" >"$T/owner"; }
+        systemctl() { echo "systemctl $*" >>"$T/calls"; }
+        systemd-run() { printf "systemd-run %s\n" "$*" >>"$T/calls"; printf "%s\n" "$@" >"$T/unit-args"; return "${SR_RC:-0}"; }
+        pgrep() { [[ -f $PGREP_FILE ]]; }
+        sleep() { :; }
+        runuser() { shift 3; "$@"; }   # runuser -u USER -- cmd…: run as ourselves
+        install() { local a=() o; while (($#)); do case $1 in -o|-g) shift ;; *) a+=("$1") ;; esac; shift; done; command install "${a[@]}"; }
+        owner_of() { local o; o=$(stat -c %U -- "$1"); [[ $o == "$ME" ]] && o=${FAKE_OWNER:-$(cat "$T/owner" 2>/dev/null || echo agent)}; echo "$o"; }
+        load_conf
+        '"$1" >"$T/out" 2>&1
+}
+
+# A prepared task dir as the poller leaves it.
+task_dir() { # task
+    local d="$T/var/work/$1"
+    mkdir -p "$d/code/.claude" "$d/code/.sb-out" "$d/home"
+    : >"$d/code/CLAUDE.md"
+}
+
+# ============================================================ tests
+test_args() {
+    setup
+    local a rc
+    for a in "execute T-003; id" "foo T-003" "execute T-003 extra" "plan" "check now" "reset ../T-003" \
+        "plan T-03" "plan t-003" "execute T-0031" "" "prepare T-003 --x"; do
+        rc=0
+        # shellcheck disable=SC2086  # word splitting of the case is intended
+        bash -c 'source "$1"; shift; validate_args "$@"' _ "${WRAP}" $a || rc=$?
+        check "args: rejected: '${a}'" [ "$rc" -eq 64 ]
+    done
+    rc=0
+    bash "${WRAP}" execute 'T-003; id' >"$T/out" 2>&1 || rc=$?
+    check "args: executed wrapper exits 64 on bad input" [ "$rc" -eq 64 ]
+    check "args: nothing started" calls_lack .
+    for a in "check" "plan T-003" "execute T-123" "prepare T-000" "reset T-999"; do
+        # shellcheck disable=SC2086
+        check "args: accepted: '${a}'" bash -c 'source "$1"; shift; validate_args "$@"' _ "${WRAP}" $a
+    done
+    teardown
+}
+
+test_conf() {
+    setup
+    chmod 666 "$T/conf"
+    local rc=0
+    wrap 'true' || rc=$?
+    check "conf: group/world-writable config refused (67)" [ "$rc" -eq 67 ]
+    chmod 644 "$T/conf"
+    sed -i '/^TOKEN_FILE=/d' "$T/conf"
+    rc=0
+    wrap 'true' || rc=$?
+    check "conf: missing value refused (67)" [ "$rc" -eq 67 ]
+    teardown
+}
+
+test_symlink_task_dir() {
+    setup
+    mkdir -p "$T/elsewhere/code/.claude" "$T/elsewhere/home"
+    : >"$T/elsewhere/code/CLAUDE.md"
+    ln -s "$T/elsewhere" "$T/var/work/T-301"
+    local rc=0
+    wrap 'TASK=T-301 MODE=plan; do_run' || rc=$?
+    check "R1: symlinked task dir -> refused (65)" [ "$rc" -eq 65 ]
+    check "R1: nothing chowned" calls_lack '^chown'
+    check "R1: no unit started" calls_lack '^systemd-run'
+    rc=0
+    wrap 'TASK=T-301 MODE=prepare; do_prepare' || rc=$?
+    check "R1: prepare on a symlink -> refused (65)" [ "$rc" -eq 65 ]
+    check "R1: prepare chowned nothing" calls_lack '^chown'
+
+    # mount point replaced by a symlink
+    task_dir T-302
+    rm -rf "$T/var/work/T-302/code/.claude"
+    ln -s / "$T/var/work/T-302/code/.claude"
+    rc=0
+    wrap 'TASK=T-302 MODE=plan; do_run' || rc=$?
+    check "R1: symlinked mount point -> refused (65)" [ "$rc" -eq 65 ]
+    check "R1: mount point case chowned nothing" calls_lack '^chown'
+
+    # task dir owned by someone unexpected
+    task_dir T-303
+    rc=0
+    wrap 'TASK=T-303 MODE=plan; FAKE_OWNER=mallory; do_run' || rc=$?
+    check "R1: foreign owner -> refused (65)" [ "$rc" -eq 65 ]
+    teardown
+}
+
+test_prepare() {
+    setup
+    local rc=0
+    wrap 'TASK=T-310 MODE=prepare; do_prepare' || rc=$?
+    check "prepare: new task dir created" [ "$rc" -eq 0 -a -d "$T/var/work/T-310" ]
+    check "prepare: mode 0700" [ "$(stat -c %a "$T/var/work/T-310")" = 700 ]
+    : >"$T/pgrep"
+    rc=0
+    wrap 'TASK=T-310 MODE=prepare; do_prepare' || rc=$?
+    check "prepare: left-over sandbox process -> 69, not handed back" [ "$rc" -eq 69 ]
+    check "prepare: left-over unit stopped first" calls_have '^systemctl stop sb-claude-T-310.service'
+    check "prepare: nothing chowned while a process runs" calls_lack '^chown'
+    rm -f "$T/pgrep"
+    rc=0
+    wrap 'TASK=T-310 MODE=prepare; do_prepare' || rc=$?
+    check "prepare: existing dir taken back" [ "$rc" -eq 0 ]
+    check "prepare: chown -R -P -h to the agent" calls_have "^chown -R -P -h agent:agent -- $T/var/work/T-310$"
+    teardown
+}
+
+test_steer_copy() {
+    setup
+    task_dir T-320
+    ln -s /etc/passwd "$T/src/claude/evil"
+    local rc=0
+    wrap 'TASK=T-320 MODE=plan; do_run' || rc=$?
+    check "R2: symlink in claude/ -> refused (66)" [ "$rc" -eq 66 ]
+    check "R2: nothing chowned" calls_lack '^chown'
+    check "R2: no unit started" calls_lack '^systemd-run'
+    rm "$T/src/claude/evil"
+    mkfifo "$T/src/claude/fifo"
+    rc=0
+    wrap 'TASK=T-320 MODE=plan; do_run' || rc=$?
+    check "R2: FIFO in claude/ -> refused (66)" [ "$rc" -eq 66 ]
+    rm "$T/src/claude/fifo"
+    ln "$T/src/CLAUDE.md" "$T/src/claude/hard"
+    rc=0
+    wrap 'TASK=T-320 MODE=plan; do_run' || rc=$?
+    check "R2: hard link in the copy -> refused (66)" [ "$rc" -eq 66 ]
+    teardown
+}
+
+test_run() {
+    setup
+    task_dir T-330
+    chmod u+s "$T/src/CLAUDE.md"
+    local rc=0
+    wrap 'TASK=T-330 MODE=execute; do_run' || rc=$?
+    check "run: exit 0" [ "$rc" -eq 0 ]
+    check "run: dir handed to the sandbox user" calls_have "^chown -R -P -h sandbox:sandbox -- $T/var/work/T-330$"
+    check "run: dir handed back to the agent" calls_have "^chown -R -P -h agent:agent -- $T/var/work/T-330$"
+    check "run: hand-back after the unit" bash -c "grep -n . '$T/calls' | grep -E 'systemd-run|agent:agent' | tail -1 | grep -q agent:agent"
+    local u="$T/unit-args"
+    check "run: runs as the sandbox user" grep -qx -- '--uid=sandbox' "$u"
+    check "run: fixed unit name" grep -qx -- '--unit=sb-claude-T-330' "$u"
+    check "run: inner gets only mode and task" bash -c "tail -4 '$u' | tr '\n' ' ' | grep -qx -- '-- $T/bin/inner execute T-330 '"
+    for p in 'ProtectHome=yes' 'ProtectSystem=strict' 'NoNewPrivileges=yes' 'RestrictSUIDSGID=yes' 'PrivateTmp=yes' \
+        'MemoryMax=6G' 'TasksMax=512' 'CPUQuota=250%' 'RuntimeMaxSec=3720' "BindPaths=$T/var/work/T-330 $T/var/work/T-330/code" \
+        'RestrictNamespaces=yes' "--setenv=SB_SETTINGS=$T/run/sb-claude/T-330/claude/headless/settings-execute.json" \
+        "LoadCredential=claude-token:$T/token" 'IPAddressAllow=127.0.0.53/32' '--setenv=UV_LOCKED=1' \
+        '--setenv=SB_TIME_LIMIT=3600' "--setenv=HOME=$T/var/work/T-330/home"; do
+        check "run: unit has ${p}" grep -qxF -- "$p" "$u"
+    done
+    check "run: IP filter blocks localhost and LAN" grep -qE '^IPAddressDeny=localhost .*192\.168\.0\.0/16' "$u"
+    check "run: .claude and CLAUDE.md bound read-only from the root copy" \
+        grep -qxF "BindReadOnlyPaths=$T/run/sb-claude/T-330/claude:$T/var/work/T-330/code/.claude $T/run/sb-claude/T-330/CLAUDE.md:$T/var/work/T-330/code/CLAUDE.md" "$u"
+    check "run: caller environment not passed" bash -c "! grep -q 'SB_POLL\|GH_TOKEN' '$u'"
+    check "run: steering copy removed afterwards" [ ! -e "$T/run/sb-claude/T-330" ]
+    check "S2: task dir locked to 0700 for the run" calls_have "^chown -R -P -h sandbox:sandbox" # then chmod
+    check "S2: task dir is 0700 after the run" [ "$(stat -c %a "$T/var/work/T-330")" = 700 ]
+
+    task_dir T-331
+    rc=0
+    wrap 'TASK=T-331 MODE=plan; SR_RC=124; do_run' || rc=$?
+    check "run: Claude exit code passed through (124)" [ "$rc" -eq 124 ]
+    check "run: handed back after a failed run" calls_have "^chown -R -P -h agent:agent -- $T/var/work/T-331$"
+    teardown
+}
+
+test_setid() {
+    setup
+    task_dir T-340
+    : >"$T/var/work/T-340/code/x"
+    chmod 4755 "$T/var/work/T-340/code/x"
+    local rc=0
+    wrap 'TASK=T-340 MODE=plan; do_run' || rc=$?
+    check "S3: set-uid file after the run -> 70" [ "$rc" -eq 70 ]
+    check "S3: root does not chmod inside the tree (bits go with the chown)" [ "$(stat -c %a "$T/var/work/T-340/code/x")" = 4755 ]
+    check "S3: logged" grep -q 'set-uid/set-gid' "$T/out"
+    check "S3: dir still handed back" calls_have "^chown -R -P -h agent:agent -- $T/var/work/T-340$"
+
+    task_dir T-341
+    rc=0
+    wrap 'TASK=T-341 MODE=plan; touch "$T/pgrep"; do_run' || rc=$?
+    check "procs: sandbox process already running -> 69" [ "$rc" -eq 69 ]
+    check "procs: nothing chowned" calls_lack "T-341"
+    teardown
+}
+
+test_self_check() {
+    setup
+    local rc=0
+    wrap 'self_check' || rc=$?
+    check "check: fails when not root and files missing (67)" [ "$rc" -eq 67 ]
+    check "check: names the missing token file" grep -q 'token file not root 0600' "$T/out"
+    printf 'PROTECTED_PATHS="%s"\n' "$T" >>"$T/conf"
+    rc=0
+    wrap 'self_check' || rc=$?
+    check "check: readable protected path reported by number, not path" grep -q 'can read protected path #1$' "$T/out"
+    printf 'EXTRA_IP_DENY="2001:db8::/64; id"\n' >>"$T/conf"
+    rc=0
+    wrap 'true' || rc=$?
+    check "conf: EXTRA_IP_DENY with other characters refused (67)" [ "$rc" -eq 67 ]
+    teardown
+}
+
+test_inner() {
+    setup
+    local rc
+    local st="$T/run/sb-claude/T-350/claude/headless/settings-plan.json"
+    mkdir -p "$T/code/.claude/headless" "$T/cred" "$T/ibin" "$(dirname "$st")"
+    echo '{}' >"$T/code/.claude/headless/settings-plan.json"
+    echo '{}' >"$st"
+    chmod 444 "$st"
+    printf 'tok-123' >"$T/cred/claude-token"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s/claude-args"; printf "%%s" "$CLAUDE_CODE_OAUTH_TOKEN" >"%s/claude-tok"\n' "$T" "$T" >"$T/ibin/claude"
+    chmod +x "$T/ibin/claude"
+    inner() { # SB_SETTINGS args...
+        local s=$1
+        shift
+        (cd "$T/code" && env -i PATH="$T/ibin:/usr/bin:/bin" CREDENTIALS_DIRECTORY="$T/cred" SB_TIME_LIMIT=60 \
+            SB_SETTINGS="$s" bash "${INNER_SRC}" "$@") >"$T/out" 2>&1
+    }
+    rc=0
+    inner "$st" plan T-350 || rc=$?
+    check "inner: runs claude" [ "$rc" -eq 0 ]
+    check "inner: fixed prompt" grep -qx '/task-plan T-350' "$T/claude-args"
+    check "S3: settings from the root copy, not the work dir" grep -qx "$st" "$T/claude-args"
+    rc=0
+    inner "$T/code/.claude/headless/settings-plan.json" plan T-350 || rc=$?
+    check "S3: settings inside the work dir refused (66)" [ "$rc" -eq 66 ]
+    chmod 644 "$st"
+    rc=0
+    inner "$st" plan T-350 || rc=$?
+    check "S3: writable settings refused (66)" [ "$rc" -eq 66 ]
+    chmod 444 "$st"
+    rc=0
+    inner "$st" execute T-350 || rc=$?
+    check "S3: settings for another kind refused (66)" [ "$rc" -eq 66 ]
+    check "inner: dontAsk" grep -qx dontAsk "$T/claude-args"
+    check "inner: token from the credential" [ "$(cat "$T/claude-tok")" = tok-123 ]
+    for a in "execute T-350; id" "plan" "shell T-350"; do
+        rc=0
+        # shellcheck disable=SC2086
+        inner "$st" $a || rc=$?
+        check "inner: rejects '${a}'" [ "$rc" -eq 64 ]
+    done
+    teardown
+}
+
+test_args
+test_conf
+test_symlink_task_dir
+test_prepare
+test_steer_copy
+test_run
+test_setid
+test_self_check
+test_inner
+
+printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
+[[ ${FAIL} -eq 0 ]]

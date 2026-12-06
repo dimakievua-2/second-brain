@@ -9,9 +9,13 @@
 # Trust rules:
 # - Claude never gets a GitHub credential. The token lives in a non-exported variable and is handed only
 #   to `gh` and to git commands on the poller's own bare mirrors.
+# - Claude runs as a separate sandbox user through one root wrapper (CLAUDE_RUNNER=wrapper, sb-claude-run):
+#   it cannot read this user's App key, state or mirrors. Without the wrapper (CLAUDE_RUNNER=direct) only
+#   plan runs happen, never execute; a broken wrapper blocks the run (fail closed).
 # - The poller never runs git inside the checkouts Claude worked in. It builds one commit from their
-#   working-tree files in its own mirror (fresh index), checks the paths there and pushes from there,
-#   with explicit refspecs to the task branch only.
+#   working-tree files in its own mirror (fresh index) and checks the paths there. The checked commit is
+#   then sent through the GitHub API (so GitHub signs it) to the task branch only; the remote tree and
+#   parent must match the checked ones before the branch moves.
 # - Skills, headless settings and these scripts come from `main` checkouts only.
 #
 # Config: sb-poll.conf.example. State: $SB_STATE_DIR/tasks/T-NNN.json (a cache; GitHub is the source of
@@ -24,19 +28,25 @@ SB_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/sb-common.sh
 source "${SB_SCRIPTS}/sb-common.sh"
 sb_load_conf
-sb_require_vars OWNER_LOGIN AGENT_LOGIN AGENT_EMAIL PRIVATE_REPO PUBLIC_REPO CLAUDE_TOKEN_FILE
+sb_require_vars OWNER_LOGIN AGENT_LOGIN AGENT_EMAIL PRIVATE_REPO PUBLIC_REPO
+[[ ${CLAUDE_RUNNER} == direct ]] && sb_require_vars CLAUDE_TOKEN_FILE
 
 TASK_BRANCH_RE='^task/(T-[0-9]{3})-[a-z0-9-]+$'
 PROTECTED_RE='^(claude/|CLAUDE\.md$|\.github/)'
-PUBLIC_FORBIDDEN_RE='(^|/)(private|\.claude|secrets)(/|$)|(^|/)CLAUDE(\.local)?\.md$|(^|/)\.env($|\.)|\.(pem|key|gpg)$|^\.sb-out/'
+PUBLIC_FORBIDDEN_RE='(^|/)(private|\.claude|secrets)(/|$)|(^|/)CLAUDE(\.local)?\.md$|(^|/)\.env($|\.)|\.(pem|key|gpg)$|^\.sb-out/|(^|/)\.github/'
 PUBLIC_ALLOWED_RE='(^|/)\.env\.example$'
-# Claude must not be able to run code, use git or read the poller's secrets: the headless settings must
-# carry these deny rules (deny wins over any allow, also over the project settings.json).
-REQUIRED_DENIES=('Bash(git *)' 'Bash(uv *)' 'Bash(python *)' 'Bash(python3 *)' 'Bash(sudo *)'
+# The headless settings must carry these deny rules (deny wins over any allow, also over the project
+# settings.json). Plan runs may not run code; execute runs may run the project's tests and linter (as the
+# sandbox user) but still no git, network tools, shells, docker, sudo, or edits to the agent config.
+REQUIRED_DENIES_PLAN=('Bash(git *)' 'Bash(uv *)' 'Bash(python *)' 'Bash(python3 *)' 'Bash(sudo *)'
     'Bash(curl *)' 'Bash(gh *)' 'Bash(bash *)' 'Bash(sh *)' 'Read(//proc/**)' 'Read(~/.config/sb-poller/**)')
+REQUIRED_DENIES_EXECUTE=('Bash(git *)' 'Bash(sudo *)' 'Bash(curl *)' 'Bash(wget *)' 'Bash(gh *)' 'Bash(bash *)'
+    'Bash(sh *)' 'Bash(docker *)' 'Bash(ssh *)' 'Read(//proc/**)' 'Read(~/.config/sb-poller/**)'
+    'Edit(.claude/**)' 'Edit(CLAUDE.md)' 'Edit(private/claude/**)')
+DEP_FILES_RE='(^|/)(pyproject\.toml|uv\.lock)$'
 COMMENT_MAX=3500
-MP="${SB_WORK}/.mirror/private.git"
-MPUB="${SB_WORK}/.mirror/public.git"
+MP="${SB_MIRROR}/private.git"
+MPUB="${SB_MIRROR}/public.git"
 RUN_MARK="${SB_STATE_DIR}/.ran-this-poll"
 R="${PRIVATE_REPO}"
 ROWNER="${R%%/*}"
@@ -140,6 +150,10 @@ brief_text() { # task sha -> content of the brief (empty if none)
     local b
     b="$(brief_path "$1" "$2" | sed -n 1p)"
     if [[ -n $b ]]; then gitm -C "${MP}" show "$2:${b}" 2>/dev/null || true; fi
+}
+
+brief_docs_only() { # task sha -> true if the brief says `- **Docs only:** yes` (both spellings accepted)
+    grep -Eiq '^[-* ]*docs[ -]only[*: ]+yes' <<<"$(brief_text "$1" "$2")"
 }
 
 find_pr() { # branch state(open|closed) -> PR number or empty
@@ -269,9 +283,15 @@ check_approval() { # task pr prj head branch
         sb_log "$1 ignored label approved (event ${id}) by ${login}: ${why}"
         return 1
     fi
-    if [[ ${EXECUTE_DOCS_ONLY} == 1 ]] && ! grep -Eiq '^[-* ]*docs[ -]only[*: ]+yes' <<<"$(brief_text "$1" "$4")"; then
+    if [[ ${CLAUDE_RUNNER} != wrapper ]]; then
         label_del "$2" approved
-        block "$1" "$2" "Execute refused: until the agent runs as a separate user (T-003), only briefs marked \`Docs only: yes\` are executed."
+        block "$1" "$2" "Execute refused: runner \`${CLAUDE_RUNNER}\`, execute runs need the sandbox wrapper."
+        state_save
+        return 1
+    fi
+    if [[ ${EXECUTE_DOCS_ONLY} == 1 ]] && ! brief_docs_only "$1" "$4"; then
+        label_del "$2" approved
+        block "$1" "$2" "Execute refused: EXECUTE_DOCS_ONLY=1, and this brief is not marked \`- **Docs only:** yes\`."
         state_save
         return 1
     fi
@@ -521,20 +541,69 @@ main_checkout_ok() {
 }
 
 settings_ok() { # kind
-    local f="${SB_MAIN_PRIVATE}/claude/headless/settings-$1.json"
+    local f="${SB_MAIN_PRIVATE}/claude/headless/settings-$1.json" req
+    if [[ $1 == execute ]]; then req=("${REQUIRED_DENIES_EXECUTE[@]}"); else req=("${REQUIRED_DENIES_PLAN[@]}"); fi
     if ! jq -e '(.permissions.deny // []) as $d | $ARGS.positional | all(. as $r | $d | index($r) != null)' \
-        --args "${REQUIRED_DENIES[@]}" <"$f" >/dev/null 2>&1; then
+        --args "${req[@]}" <"$f" >/dev/null 2>&1; then
         POLICY="headless settings for $1 are missing or lack the required deny rules"
         return 1
     fi
 }
 
+# Fail closed: is the configured runner usable for this run? Wrapper mode asks the root wrapper for its
+# self-check before every run. Direct mode (Claude as this user, who holds the App key) never executes:
+# the execute settings allow running tests, which would run code as this user.
+runner_ok() { # kind task head
+    local out
+    case ${CLAUDE_RUNNER} in
+    wrapper)
+        out="$(sudo -n "${CLAUDE_WRAPPER}" check </dev/null 2>&1)" || true
+        if [[ $out != ok ]]; then
+            POLICY="sandbox wrapper self-check failed ($(head -c 300 <<<"${out}" | tr '\n' ';' | tr -c 'A-Za-z0-9 ._:;/=!-' '?'))"
+            return 1
+        fi
+        ;;
+    direct)
+        if [[ $1 == execute ]]; then
+            POLICY="runner is \`direct\` (no sandbox user): execute runs need the sandbox wrapper"
+            return 1
+        fi
+        ;;
+    *)
+        POLICY="unknown CLAUDE_RUNNER (use wrapper or direct)"
+        return 1
+        ;;
+    esac
+}
+
+space_ok() {
+    local kb
+    kb="$(df -Pk "${SB_WORK}" 2>/dev/null | awk 'NR == 2 {print $4}')"
+    if [[ ! ${kb:-0} =~ ^[0-9]+$ || ${kb:-0} -lt $((MIN_FREE_GB * 1048576)) ]]; then
+        POLICY="less than ${MIN_FREE_GB} GiB free for the work dir"
+        return 1
+    fi
+}
+
 # Fresh clones for Claude: the private task branch at exactly $head, the public repo at main (plan) or
-# at the task branch / main (execute). Sets W CODE PRIV OUT PUB_BASE.
+# at the task branch / main (execute). Layout: $W/code (public clone, private/ inside), $W/home (fresh HOME
+# for the run). Poller-only files (index, excludes, Claude's output) live in $P, which Claude can't reach.
+# Sets W P CODE PRIV OUT PUB_BASE.
 prepare_workdir() { # task branch head kind
     W="${SB_WORK}/$1"
+    P="${SB_STATE_DIR}/run/$1"
     [[ $W =~ /T-[0-9]{3}$ ]] || return 1
-    rm -rf -- "$W" && mkdir -p "$W" || return 1
+    rm -rf -- "$P" && mkdir -p "$P" || return 1
+    if [[ ${CLAUDE_RUNNER} == wrapper ]]; then
+        # The work root belongs to root; the wrapper creates the task dir (or takes it back) for us.
+        # shellcheck disable=SC2024  # the log is ours on purpose: written as this user, not as root
+        sudo -n "${CLAUDE_WRAPPER}" prepare "$1" </dev/null >>"$P/wrapper.log" 2>&1 || return 1
+        [[ -d $W && ! -L $W && -O $W ]] || return 1
+        chmod -R u+rwX -- "$W" && find "$W" -mindepth 1 -delete || return 1
+    else
+        rm -rf -- "$W" && mkdir -p "$W" || return 1
+    fi
+    mkdir "$W/home" || return 1
     CODE="$W/code"
     PRIV="${CODE}/private"
     OUT="${CODE}/.sb-out"
@@ -549,11 +618,16 @@ prepare_workdir() { # task branch head kind
     gitm -C "${CODE}" checkout -q --detach "${PUB_BASE}" || return 1
     gitm clone -q --no-hardlinks --no-checkout "${MP}" "${PRIV}" || return 1
     gitm -C "${PRIV}" checkout -q --detach "$3" || return 1
-    ln -s "${SB_MAIN_PRIVATE}/claude" "${CODE}/.claude" || return 1
-    ln -s "${SB_MAIN_PRIVATE}/CLAUDE.md" "${CODE}/CLAUDE.md" || return 1
+    if [[ ${CLAUDE_RUNNER} == wrapper ]]; then
+        # Empty mount points: the wrapper binds a root-owned read-only copy of claude/ and CLAUDE.md here.
+        mkdir "${CODE}/.claude" && : >"${CODE}/CLAUDE.md" || return 1
+    else
+        ln -s "${SB_MAIN_PRIVATE}/claude" "${CODE}/.claude" || return 1
+        ln -s "${SB_MAIN_PRIVATE}/CLAUDE.md" "${CODE}/CLAUDE.md" || return 1
+    fi
     mkdir -p "${OUT}" || return 1
-    printf '/.sb-out/\n/private/\n/.claude\n/CLAUDE.md\n' >"$W/exclude-public"
-    : >"$W/exclude-private"
+    printf '/.sb-out/\n/private/\n/.claude\n/CLAUDE.md\n' >"$P/exclude-public"
+    : >"$P/exclude-private"
 }
 
 write_context() { # task branch head kind reason commentsfile
@@ -565,7 +639,8 @@ write_context() { # task branch head kind reason commentsfile
         printf -- '- Brief: private/%s\n' "$(brief_path "$1" "$3" | sed -n 1p)"
         printf -- '- Plan file: private/docs/tasks/%s-plan.md\n' "$1"
         printf -- '- Review file: private/docs/tasks/%s-review.md (%s)\n' "$1" "${review}"
-        printf -- '- Docs-only mode: %s\n' "$([[ ${EXECUTE_DOCS_ONLY} == 1 ]] && echo yes || echo no)"
+        printf -- '- Docs-only mode: %s\n' "$([[ ${DOCS_ONLY} == 1 ]] && echo yes || echo no)"
+        printf -- '- Runner: %s\n' "${CLAUDE_RUNNER}"
         printf '\n## Branch vs. main (you have no git; this is the poller'"'"'s view)\n\n```\n'
         gitm -C "${MP}" log --oneline --no-decorate -n 30 "main..$3" || true
         gitm -C "${MP}" diff --stat=100 "main...$3" | tail -n 40 || true
@@ -574,28 +649,43 @@ write_context() { # task branch head kind reason commentsfile
     } >"${OUT}/context.md"
 }
 
+# Time limit like "20m" -> seconds.
+to_secs() {
+    case $1 in
+    *h) echo $((${1%h} * 3600)) ;;
+    *m) echo $((${1%m} * 60)) ;;
+    *s) echo "${1%s}" ;;
+    *) echo "$1" ;;
+    esac
+}
+
 run_claude() ( # kind task -- subshell: clean environment, no GitHub token
     local settings limit tok v
     settings="${SB_MAIN_PRIVATE}/claude/headless/settings-$1.json"
     limit="${PLAN_TIMEOUT}"
     [[ $1 == execute ]] && limit="${EXECUTE_TIMEOUT}"
-    tok="$(<"${CLAUDE_TOKEN_FILE}")"
     TOKEN=""
     while IFS= read -r v; do
         case $v in HOME | PATH | LANG | LC_ALL | TERM | USER | LOGNAME | TZ) ;; *) unset "$v" 2>/dev/null || true ;; esac
     done < <(compgen -e)
+    if [[ ${CLAUDE_RUNNER} == wrapper ]]; then
+        # The wrapper applies its own limits; this is only a backstop above them.
+        exec 9>&- timeout --kill-after=60s "$(($(to_secs "${limit}") + 600))s" \
+            sudo -n "${CLAUDE_WRAPPER}" "$1" "$2" </dev/null >"$P/claude.json" 2>"$P/claude.err"
+    fi
+    tok="$(<"${CLAUDE_TOKEN_FILE}")"
     export CLAUDE_CODE_OAUTH_TOKEN="${tok}"
     cd "${CODE}"
     exec 9>&- timeout --kill-after=60s "${limit}" "${CLAUDE_BIN}" -p "/task-$1 $2" \
         --setting-sources project --settings "${settings}" --permission-mode dontAsk \
-        --strict-mcp-config --output-format json </dev/null >"$W/claude.json" 2>"$W/claude.err"
+        --strict-mcp-config --output-format json </dev/null >"$P/claude.json" 2>"$P/claude.err"
 )
 
 # One commit from a work tree's files on top of $base, built in a poller-owned mirror with a fresh
 # index. Nothing in the work tree's .git is used. Prints the new sha, or $base if nothing changed.
 build_commit() { # mirror worktree base message excludesfile
     local idx tree basetree
-    idx="$W/index.$(key "$1")"
+    idx="$P/index.$(key "$1")"
     rm -f "${idx}"
     GIT_INDEX_FILE="${idx}" gitm --git-dir="$1" --work-tree="$2" read-tree "$3" || return 1
     GIT_INDEX_FILE="${idx}" gitm --git-dir="$1" --work-tree="$2" -c core.excludesFile="$5" add -A || return 1
@@ -616,6 +706,24 @@ bad_modes() { # mirror base new -> true if the change adds symlinks or submodule
     gitm --git-dir="$1" diff --raw --no-renames "$2" "$3" | awk '{print $2}' | grep -Eq '^(120000|160000)$'
 }
 
+# Send a checked local commit through the API (sb_api_commit) and fetch the result into the mirror.
+# Sets PUSHED (the remote sha) and adds a note when GitHub did not mark it Verified.
+push_api() { # repo mirror parent local-commit branch
+    local rc=0
+    sb_api_commit "$@" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        sb_log "push to ${5} failed: ${API_ERR}"
+        [[ $rc -eq 3 ]] && POLICY="${API_ERR}; nothing pushed to ${5}"
+        return "$rc"
+    fi
+    PUSHED="${API_SHA}"
+    gitr -C "$2" fetch -q origin "+refs/heads/$5:refs/heads/$5" ||
+        sb_log "warn: could not fetch ${5} after the push"
+    if [[ ${API_VERIFIED} != true ]]; then
+        NOTES+="- Warning: commit \`${PUSHED:0:12}\` on \`$5\` is not shown as Verified (${API_REASON})."$'\n'
+    fi
+}
+
 final_comment() { # kind task sha out
     BODY="${BODY//<!-- sb-agent/<!-- removed:sb-agent}" # only the poller writes markers
     {
@@ -625,6 +733,8 @@ final_comment() { # kind task sha out
             printf '%s\n' "${BODY}"
         fi
         printf '\n---\n'
+        printf 'Runner: `%s`.\n' "${CLAUDE_RUNNER}"
+        [[ -n ${NOTES} ]] && printf '%s' "${NOTES}"
         if [[ $1 == plan ]]; then
             printf 'Plan `docs/tasks/%s-plan.md` at `%s`. **Adding the label `approved` applies to `%s` only.**\n' "$2" "$3" "$3"
             [[ ${CANCEL_APPROVAL} == 1 ]] && printf '\nLabel `approved` removed: the plan changed after it was set.\n'
@@ -640,8 +750,8 @@ publish_plan() { # task branch head
     BODY="$(safe_read "${OUT}/comment.md" 20000)" || return 1
     [[ -n ${BODY} ]] || return 1
     verdict="$(safe_read "${OUT}/verdict" 40 | tr -cd 'a-z-' || true)"
-    new="$(build_commit "${MP}" "${PRIV}" "$3" "$1: plan (task poller)" "$W/exclude-private")" || return 1
-    pnew="$(build_commit "${MPUB}" "${CODE}" "${PUB_BASE}" "unused" "$W/exclude-public")" || return 1
+    new="$(build_commit "${MP}" "${PRIV}" "$3" "$1: plan (task poller)" "$P/exclude-private")" || return 1
+    pnew="$(build_commit "${MPUB}" "${CODE}" "${PUB_BASE}" "unused" "$P/exclude-public")" || return 1
     if [[ $pnew != "${PUB_BASE}" ]]; then
         POLICY="plan run changed the code checkout"
         return 3
@@ -653,7 +763,8 @@ publish_plan() { # task branch head
             POLICY="plan run changed files other than ${plan}: $(safe_names <<<"${pch}")"
             return 3
         fi
-        gitr -C "${MP}" push -q origin "${new}:refs/heads/$2" || return 1
+        push_api "${R}" "${MP}" "$3" "$new" "$2" || return $?
+        new="${PUSHED}"
         PUSHED_PRIV="$new"
         sset '.agent_heads += [$n]' --arg n "$new"
     else
@@ -663,8 +774,8 @@ publish_plan() { # task branch head
     sset '.seen_head = $n | .plan_sha = $n | .pending_comment = $n' --arg n "$new"
     state_save
     ensure_pr "$1" "$2" "$new" || return 1
-    final_comment plan "$1" "$new" "$W/comment-final.md"
-    out="$(comment "$(sget .pr)" "$W/comment-final.md")" || return 1
+    final_comment plan "$1" "$new" "$P/comment-final.md"
+    out="$(comment "$(sget .pr)" "$P/comment-final.md")" || return 1
     sset '.pending_comment = null | .plan_comment_at = $t | .phase = "awaiting-approval"' \
         --arg t "$(cut -f2 <<<"${out}" | grep -E '^[0-9]{4}-' || now)"
     [[ ${CANCEL_APPROVAL} == 1 ]] && label_del "$(sget .pr)" approved
@@ -679,7 +790,7 @@ publish_execute() { # task branch head
     [[ -n ${BODY} ]] || return 1
     verdict="$(safe_read "${OUT}/verdict" 40 | tr -cd 'a-z-' || true)"
     [[ $verdict == blocked ]] || verdict="done"
-    new="$(build_commit "${MP}" "${PRIV}" "$3" "$1: report (task poller)" "$W/exclude-private")" || return 1
+    new="$(build_commit "${MP}" "${PRIV}" "$3" "$1: report (task poller)" "$P/exclude-private")" || return 1
     [[ $new != "$3" ]] || return 1
     pch="$(gitm --git-dir="${MP}" diff --name-only "$3" "$new")" || return 1
     if grep -qv '^docs/' <<<"${pch}" || bad_modes "${MP}" "$3" "$new"; then
@@ -687,10 +798,10 @@ publish_execute() { # task branch head
         return 3
     fi
     grep -qxF "${report}" <<<"${pch}" || return 1
-    pnew="$(build_commit "${MPUB}" "${CODE}" "${PUB_BASE}" "$1: implementation (task poller)" "$W/exclude-public")" || return 1
+    pnew="$(build_commit "${MPUB}" "${CODE}" "${PUB_BASE}" "$1: implementation (task poller)" "$P/exclude-public")" || return 1
     if [[ $pnew != "${PUB_BASE}" ]]; then
-        if [[ ${EXECUTE_DOCS_ONLY} == 1 ]]; then
-            POLICY="docs-only mode, but the public checkout changed"
+        if [[ ${DOCS_ONLY} == 1 ]]; then
+            POLICY="docs-only run, but the public checkout changed"
             return 3
         fi
         pch="$(gitm --git-dir="${MPUB}" diff --name-only "${PUB_BASE}" "$pnew")" || return 1
@@ -699,27 +810,35 @@ publish_execute() { # task branch head
             POLICY="forbidden path or file type in the public change: $(grep -E "${PUBLIC_FORBIDDEN_RE}" <<<"${pch}" | safe_names)"
             return 3
         fi
-        grep -v '^[[:space:]]*$' "${PUBLIC_DENYLIST}" >"$W/deny.txt" 2>/dev/null || true
-        if [[ ! -s $W/deny.txt ]]; then
+        grep -v '^[[:space:]]*$' "${PUBLIC_DENYLIST}" >"$P/deny.txt" 2>/dev/null || true
+        if [[ ! -s $P/deny.txt ]]; then
             POLICY="no public denylist configured; a public push needs one"
             return 3
         fi
-        gitm --git-dir="${MPUB}" diff --text "${PUB_BASE}" "$pnew" >"$W/public.diff" || return 1
-        deny="$(grep '^+' "$W/public.diff" | grep -ciFf "$W/deny.txt" || true)"
+        gitm --git-dir="${MPUB}" diff --text "${PUB_BASE}" "$pnew" >"$P/public.diff" || return 1
+        deny="$({
+            grep '^+' "$P/public.diff"
+            printf '%s\n' "${pch}"
+        } | grep -ciFf "$P/deny.txt" || true)"
         if [[ ${deny:-0} -gt 0 ]]; then
-            POLICY="the public change contains ${deny} line(s) matching the private denylist; not pushed"
+            POLICY="the public change contains ${deny} line(s) or path(s) matching the private denylist; not pushed"
             return 3
+        fi
+        if grep -Eq "${DEP_FILES_RE}" <<<"${pch}"; then
+            NOTES+="- Dependency change, owner check: $(grep -E "${DEP_FILES_RE}" <<<"${pch}" | safe_names)"$'\n'
         fi
     fi
     # Public first: if it fails nothing is published. After the first push every failure blocks.
     PUBLIC_PR_NOTE=""
     if [[ $pnew != "${PUB_BASE}" ]]; then
-        gitr -C "${MPUB}" push -q origin "${pnew}:refs/heads/${pub}" || return 1
+        push_api "${PUBLIC_REPO}" "${MPUB}" "${PUB_BASE}" "$pnew" "${pub}" || return $?
+        pnew="${PUSHED}"
     fi
-    if ! gitr -C "${MP}" push -q origin "${new}:refs/heads/$2"; then
-        POLICY="the code branch was pushed but the report push failed"
+    if ! push_api "${R}" "${MP}" "$3" "$new" "$2"; then
+        POLICY="the code branch was pushed but the report push failed (${API_ERR})"
         return 3
     fi
+    new="${PUSHED}"
     PUSHED_PRIV="$new"
     sset '.agent_heads += [$n] | .seen_head = $n' --arg n "$new"
     state_save
@@ -738,8 +857,8 @@ publish_execute() { # task branch head
         fi
         PUBLIC_PR_NOTE=" Code PR: ${PUBLIC_REPO}#${ppr} (\`${pnew:0:12}\`)."
     fi
-    final_comment execute "$1" "$new" "$W/comment-final.md"
-    if ! out="$(comment "$(sget .pr)" "$W/comment-final.md")"; then
+    final_comment execute "$1" "$new" "$P/comment-final.md"
+    if ! out="$(comment "$(sget .pr)" "$P/comment-final.md")"; then
         POLICY="pushed, but the result comment failed"
         return 3
     fi
@@ -752,6 +871,11 @@ publish_execute() { # task branch head
 run_task() { # task branch head kind reason commentsfile
     local rc=0 fails
     PUSHED_PRIV=""
+    NOTES=""
+    DOCS_ONLY=0
+    if [[ $4 == execute ]] && { [[ ${EXECUTE_DOCS_ONLY} == 1 ]] || brief_docs_only "$1" "$3"; }; then
+        DOCS_ONLY=1
+    fi
     printf '%s' "${ST0}" >"${SB_STATE_DIR}/tmp-st0.json"
     sset '.phase = $p | .last_run = {kind: $k, started: $s, base: $h,
             prev: ($st0[0] | {phase, cursors, unblock_event_id, approved_event_id})}' \
@@ -759,7 +883,7 @@ run_task() { # task branch head kind reason commentsfile
         --slurpfile st0 "${SB_STATE_DIR}/tmp-st0.json"
     state_save
     POLICY=""
-    if ! main_checkout_ok || ! settings_ok "$4"; then
+    if ! main_checkout_ok || ! settings_ok "$4" || ! runner_ok "$4" "$1" "$3" || ! space_ok; then
         rc=3
     elif ! prepare_workdir "$1" "$2" "$3" "$4"; then
         sb_log "$1 could not prepare the work dir"
@@ -768,8 +892,12 @@ run_task() { # task branch head kind reason commentsfile
         write_context "$1" "$2" "$3" "$4" "$5" "$6"
         sb_log "$1 $4 run started (${5})"
         run_claude "$4" "$1" || rc=$?
-        sb_log "$1 $4 run ended exit=${rc} $(jq -r '"\(.subtype // "?") turns=\(.num_turns // "?") secs=\((.duration_ms // 0) / 1000 | floor)"' "$W/claude.json" 2>/dev/null || echo "(no json)")"
-        if [[ $rc -eq 0 ]]; then
+        sb_log "$1 $4 run ended exit=${rc} runner=${CLAUDE_RUNNER} $(jq -r '"\(.subtype // "?") turns=\(.num_turns // "?") secs=\((.duration_ms // 0) / 1000 | floor)"' "$P/claude.json" 2>/dev/null || echo "(no json)")"
+        if [[ ${CLAUDE_RUNNER} == wrapper && $rc -ge 64 && $rc -le 75 ]]; then
+            # The wrapper refused or found something (see its exit codes); never retried silently.
+            POLICY="the sandbox wrapper refused or flagged the run (exit ${rc}, see claude.err in the poller's run dir)"
+            rc=3
+        elif [[ $rc -eq 0 ]]; then
             if sb_token; then "publish_$4" "$1" "$2" "$3" || rc=$?; else rc=1; fi
         fi
     fi
@@ -823,7 +951,8 @@ close_vanished() { # file with current task branches
 }
 
 main() {
-    mkdir -p "${SB_STATE_DIR}/tasks" "${SB_STATE_DIR}/ignored" "${SB_WORK}"
+    mkdir -p "${SB_STATE_DIR}/tasks" "${SB_STATE_DIR}/ignored" "${SB_STATE_DIR}/run" "${SB_MIRROR}"
+    [[ ${CLAUDE_RUNNER} == wrapper ]] || mkdir -p "${SB_WORK}" # in wrapper mode root owns the work root
     chmod 700 "${SB_STATE_DIR}"
     exec 9>"${SB_STATE_DIR}/lock"
     if ! flock -n 9; then
