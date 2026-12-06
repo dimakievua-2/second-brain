@@ -1,0 +1,34 @@
+#!/bin/bash
+# Runs inside the transient unit started by sb-claude-run, as the sandbox user. Installed root-owned
+# (0755) at /usr/local/libexec/sb-claude-inner. Reads the Claude token from the systemd credential and
+# starts exactly one fixed Claude command. The working directory is the task's public clone.
+set -euo pipefail
+umask 022
+
+[[ $# -eq 2 && $1 =~ ^(plan|execute)$ && $2 =~ ^T-[0-9]{3}$ ]] || {
+    echo "sb-claude-inner: bad arguments" >&2
+    exit 64
+}
+[[ ${SB_TIME_LIMIT:-} =~ ^[0-9]+$ ]] || {
+    echo "sb-claude-inner: no time limit" >&2
+    exit 64
+}
+cred="${CREDENTIALS_DIRECTORY:-}/claude-token"
+[[ -r ${cred} ]] || {
+    echo "sb-claude-inner: no Claude credential" >&2
+    exit 67
+}
+# Settings come from the wrapper's root-owned copy, not via the (sandbox-owned) work dir, so code run during
+# the session can't point Claude at other settings. They must not be writable by us.
+settings="${SB_SETTINGS:-}"
+if [[ ! ${settings} =~ ^/[A-Za-z0-9/_.-]+/$2/claude/headless/settings-$1\.json$ || ${settings} == "${PWD}"/* ||
+    ! -f ${settings} || -L ${settings} || -w ${settings} ]]; then
+    echo "sb-claude-inner: headless settings missing or writable" >&2
+    exit 66
+fi
+# The token reaches only the claude process and its children (code it runs can read it: quota risk only).
+CLAUDE_CODE_OAUTH_TOKEN="$(<"${cred}")"
+export CLAUDE_CODE_OAUTH_TOKEN
+exec timeout --kill-after=30s "${SB_TIME_LIMIT}s" claude -p "/task-$1 $2" \
+    --setting-sources project --settings "${settings}" --permission-mode dontAsk \
+    --strict-mcp-config --output-format json </dev/null

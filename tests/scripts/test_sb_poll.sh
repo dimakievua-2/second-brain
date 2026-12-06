@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Offline tests for scripts/sb-poll.sh and scripts/sb-gh-token.sh.
-# Real git with local bare repos as "GitHub"; fake `gh` (fixtures + call log) and fake `claude` on PATH.
+# Real git with local bare repos as "GitHub"; fake `gh` (fixtures + call log, plus the Git data API on the
+# bare repos) and fake `claude`, `sudo` and sandbox wrapper on PATH.
 # Run: bash tests/scripts/test_sb_poll.sh   (needs git, jq, openssl, flock; no network, no Docker)
+# shellcheck disable=SC2016  # single quotes are intended: jq filters, fake scripts, Markdown backticks
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -27,6 +29,7 @@ check() { # name command...
 log_has() { grep -qE -- "$1" "$T/last.log"; }
 log_lacks() { ! grep -qE -- "$1" "$T/last.log"; }
 calls_have() { grep -qE -- "$1" "$T/gh/calls.log"; }
+calls_lack() { ! grep -qE -- "$1" "$T/gh/calls.log"; }
 bodies_have() { grep -qF -- "$1" "$T/gh/bodies.log"; }
 claude_runs() { [[ "$(wc -l <"$T/claude-calls.log")" -eq $1 ]]; }
 key() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
@@ -36,15 +39,16 @@ remote_head() { git -C "$T/remote-private.git" rev-parse "refs/heads/$1" 2>/dev/
 poll() { SB_POLL_CONF="$T/conf" PATH="$T/bin:$PATH" bash "${POLL}" >"$T/last.log" 2>&1; }
 
 # Minimal headless settings with the deny rules sb-poll.sh requires before it starts Claude.
-settings_fixture() {
-    jq -n '{permissions: {deny: ["Bash(git *)", "Bash(uv *)", "Bash(python *)", "Bash(python3 *)",
-        "Bash(sudo *)", "Bash(curl *)", "Bash(gh *)", "Bash(bash *)", "Bash(sh *)", "Read(//proc/**)",
-        "Read(~/.config/sb-poller/**)"]}}'
-}
+PLAN_DENIES='["Bash(git *)", "Bash(uv *)", "Bash(python *)", "Bash(python3 *)", "Bash(sudo *)", "Bash(curl *)",
+    "Bash(gh *)", "Bash(bash *)", "Bash(sh *)", "Read(//proc/**)", "Read(~/.config/sb-poller/**)"]'
+EXEC_DENIES='["Bash(git *)", "Bash(sudo *)", "Bash(curl *)", "Bash(wget *)", "Bash(gh *)", "Bash(bash *)", "Bash(sh *)",
+    "Bash(docker *)", "Bash(ssh *)", "Read(//proc/**)", "Read(~/.config/sb-poller/**)", "Edit(.claude/**)",
+    "Edit(CLAUDE.md)", "Edit(private/claude/**)"]'
+settings_fixture() { jq -n --argjson d "$1" '{permissions: {deny: $d}}'; }
 
 setup() {
     T="$(mktemp -d)"
-    mkdir -p "$T/bin" "$T/gh/get" "$T/gh/resp" "$T/gh/fail" "$T/main" "$T/state"
+    mkdir -p "$T/bin" "$T/gh/get" "$T/gh/resp" "$T/gh/fail" "$T/main" "$T/state" "$T/work"
     : >"$T/gh/calls.log"
     : >"$T/gh/bodies.log"
     : >"$T/claude-calls.log"
@@ -61,8 +65,8 @@ setup() {
         git config user.name Architect && git config user.email arch@example.invalid
         mkdir -p docs/tasks claude/headless
         echo '# Tasks' >docs/tasks/README.md
-        settings_fixture >claude/headless/settings-plan.json
-        settings_fixture >claude/headless/settings-execute.json
+        settings_fixture "${PLAN_DENIES}" >claude/headless/settings-plan.json
+        settings_fixture "${EXEC_DENIES}" >claude/headless/settings-execute.json
         echo '# rules' >CLAUDE.md
         git add -A && git commit -qm init && git push -q origin main
     )
@@ -86,7 +90,11 @@ PRIVATE_URL=$T/remote-private.git
 PUBLIC_URL=$T/remote-public.git
 SB_MAIN_PRIVATE=$T/main/private
 SB_WORK=$T/work
+SB_MIRROR=$T/mirror
 SB_STATE_DIR=$T/state
+CLAUDE_RUNNER=wrapper
+CLAUDE_WRAPPER=$T/bin/sb-claude-run
+MIN_FREE_GB=0
 SB_TOKEN_CMD=$T/bin/token
 CLAUDE_BIN=$T/bin/claude
 CLAUDE_TOKEN_FILE=$T/claude-token
@@ -118,6 +126,69 @@ while (($#)); do
 done
 printf '%s %s %s\n' "$method" "$path" "${fields[*]:-}" >>"$D/calls.log"
 key=$(printf '%s' "$path" | tr -c 'A-Za-z0-9._-' '_')
+if [[ $path =~ ^repos/o/(priv|pub)/git/(.*)$ ]]; then
+    # Git data API on the local bare repo ("GitHub" creates the commit as the App).
+    g() { GIT_CONFIG_GLOBAL=/dev/null git --git-dir="$repo" "$@"; }
+    repo="$D/../remote-private.git"
+    [[ ${BASH_REMATCH[1]} == pub ]] && repo="$D/../remote-public.git"
+    sub=${BASH_REMATCH[2]}
+    body=""
+    [[ $inp == - ]] && body=$(cat)
+    [[ $sub == blobs || -z $body ]] || printf '%s\n' "$body" >>"$D/bodies.log"
+    [[ -f $D/fail/${method}_$key ]] && { echo "fake gh: injected failure" >&2; exit 1; }
+    u422() { echo "fake gh: HTTP 422" >&2; exit 1; }
+    case "$method $sub" in
+    "GET matching-refs/heads/"*)
+        out=$(g for-each-ref --format='%(refname) %(objectname)' "refs/heads/${sub#matching-refs/heads/}" |
+            jq -Rs 'split("\n") | map(select(. != "") | split(" ") | {ref: .[0], object: {sha: .[1]}})') ;;
+    "POST blobs")
+        out=$(jq -r .content <<<"$body" | base64 -d | g hash-object -w --stdin | jq -R '{sha: .}') ;;
+    "POST trees")
+        export GIT_INDEX_FILE="$D/tree-index.$$"
+        g read-tree "$(jq -r .base_tree <<<"$body")"
+        jq -r '.tree[] | if .sha == null then "0 0000000000000000000000000000000000000000\t\(.path)" else "\(.mode) \(.sha)\t\(.path)" end' <<<"$body" |
+            g update-index --index-info
+        t=$(g write-tree)
+        rm -f "$GIT_INDEX_FILE"
+        [[ -f $D/tree-mismatch ]] && t=$(g hash-object -t tree -w /dev/null)
+        out=$(jq -n --arg s "$t" '{sha: $s}') ;;
+    "POST commits")
+        c=$(GIT_AUTHOR_NAME='agent-app[bot]' GIT_AUTHOR_EMAIL=bot@example.invalid GIT_COMMITTER_NAME=GitHub \
+            GIT_COMMITTER_EMAIL=noreply@example.invalid g commit-tree "$(jq -r .tree <<<"$body")" \
+            -p "$(jq -r '.parents[0]' <<<"$body")" -m "$(jq -r .message <<<"$body")")
+        if [[ -f $D/race ]]; then # someone pushes to the branch while the poller creates its commit
+            b=$(<"$D/race")
+            x=$(GIT_AUTHOR_NAME=Owner GIT_AUTHOR_EMAIL=owner@example.invalid GIT_COMMITTER_NAME=Owner \
+                GIT_COMMITTER_EMAIL=owner@example.invalid g commit-tree "$(g rev-parse "refs/heads/$b^{tree}")" -p "refs/heads/$b" -m race)
+            g update-ref "refs/heads/$b" "$x"
+            rm -f "$D/race"
+        fi
+        out=$(jq -n --arg s "$c" '{sha: $s}') ;;
+    "GET commits/"*)
+        c=${sub#commits/}
+        v=true
+        [[ -f $D/unverified ]] && v=false
+        [[ -f $D/commit-mismatch ]] && c="$c^"
+        out=$(jq -n --arg s "$c" --arg t "$(g rev-parse "$c^{tree}")" --arg p "$(g rev-parse "$c^")" --argjson v "$v" \
+            '{sha: $s, tree: {sha: $t}, parents: [{sha: $p}], verification: {verified: $v, reason: (if $v then "valid" else "unsigned" end)}}') ;;
+    "POST refs")
+        g update-ref "$(jq -r .ref <<<"$body")" "$(jq -r .sha <<<"$body")" "" 2>/dev/null || u422
+        out='{}' ;;
+    "PATCH refs/heads/"*)
+        r="refs/heads/${sub#refs/heads/}"
+        n=$(jq -r .sha <<<"$body")
+        cur=$(g rev-parse -q --verify "$r") || u422
+        g merge-base --is-ancestor "$cur" "$n" || u422
+        g update-ref "$r" "$n" "$cur" || u422
+        out='{}' ;;
+    "DELETE refs/heads/"*)
+        g update-ref -d "refs/heads/${sub#refs/heads/}" || u422
+        out='{}' ;;
+    *) echo "fake gh: no git route for $method $sub" >&2; exit 1 ;;
+    esac
+    if [[ -n $jqf ]]; then jq -r "$jqf" <<<"$out"; else printf '%s\n' "$out"; fi
+    exit 0
+fi
 [[ $inp == - ]] && { cat; echo; } >>"$D/bodies.log"
 [[ -f $D/fail/${method}_$key ]] && { echo "fake gh: injected failure" >&2; exit 1; }
 if [[ $method == GET ]]; then
@@ -162,10 +233,43 @@ else
     echo "Done: $task" >.sb-out/comment.md
     echo done >.sb-out/verdict
     [[ $mode == leak ]] && echo "connect to secret-host.lan" >src.txt
+    if [[ $mode == code ]]; then
+        mkdir -p scripts && printf '#!/bin/sh\necho hi\n' >scripts/x.sh && chmod +x scripts/x.sh
+        rm README.md
+        echo '[project]' >pyproject.toml
+    fi
+    [[ $mode == github ]] && { mkdir -p .github/workflows && echo x >.github/workflows/ci.yml; }
+    [[ $mode == leakpath ]] && echo x >secret-host-notes.txt
 fi
 exit 0
 EOF
+    # --- fake sudo (drops -n) and fake sandbox wrapper (behaviour from flag files in $T)
+    printf '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n' >"$T/bin/sudo"
+    cat >"$T/bin/sb-claude-run" <<EOF
+#!/usr/bin/env bash
+T="$T"
+EOF
+    cat >>"$T/bin/sb-claude-run" <<'EOF'
+echo "$*" >>"$T/wrapper-calls.log"
+case $1 in
+check) [[ -f $T/wrapper-broken ]] && { echo "not ok: sandbox user missing"; exit 67; }; echo ok ;;
+prepare) [[ -f $T/wrapper-refuse-prepare ]] && exit 65; mkdir -p "$T/work/$2" ;;
+plan | execute)
+    [[ -f $T/wrapper-refuse-run ]] && exit 65
+    cd "$T/work/$2/code" || exit 65
+    [[ -d .claude && ! -L .claude && -f CLAUDE.md && ! -L CLAUDE.md ]] || exit 65
+    env -i PATH="$PATH" HOME="$T/work/$2/home" CLAUDE_CODE_OAUTH_TOKEN=wrapper-token "$T/bin/claude" -p "/task-$1 $2" </dev/null ;;
+*) exit 64 ;;
+esac
+EOF
+    : >"$T/wrapper-calls.log"
     chmod +x "$T/bin/"*
+}
+wrapper_mode() { sed -i 's/^EXECUTE_DOCS_ONLY=1/EXECUTE_DOCS_ONLY=0/' "$T/conf"; } # wrapper is the default
+direct_mode() { sed -i 's/^CLAUDE_RUNNER=wrapper/CLAUDE_RUNNER=direct/' "$T/conf"; }
+approve() { # branch event-id
+    pr_open "$1" '["approved"]'
+    add_item issues/7/events '{"id":'"$2"',"event":"labeled","label":{"name":"approved"},"actor":{"login":"owner","type":"User"},"created_at":"2099-01-01T00:00:00Z"}'
 }
 
 teardown() { [[ -n $T && -d $T ]] && rm -rf -- "$T"; }
@@ -256,7 +360,7 @@ test_full_flow() {
     h1="$(remote_head "$b")"
     check "plan: Claude ran once with /task-plan" claude_runs 1
     check "plan: command" grep -q '^/task-plan T-900 ' "$T/claude-calls.log"
-    check "plan: no GitHub token in Claude's env" grep -q 'gh_token=unset oauth=fake-claude-token' "$T/claude-calls.log"
+    check "plan: no GitHub token in Claude's env" grep -q 'gh_token=unset oauth=wrapper-token' "$T/claude-calls.log"
     check "plan: plan file pushed" git -C "$T/remote-private.git" cat-file -e "$h1:docs/tasks/T-900-plan.md"
     check "plan: PR opened and assigned" calls_have '^POST repos/o/priv/issues/7/assignees assignees\[\]=owner'
     check "plan: comment has marker with sha" bodies_have "<!-- sb-agent T-900 kind=plan sha=$h1 -->"
@@ -391,10 +495,10 @@ test_docs_only_and_denylist() {
 
     setup
     b=task/T-909-leak
-    sed -i 's/^EXECUTE_DOCS_ONLY=1/EXECUTE_DOCS_ONLY=0/' "$T/conf"
+    wrapper_mode
     printf 'secret-host\n\n' >"$T/denylist"
     no_pr "$b"
-    push_brief "$b" T-909 owner
+    push_brief "$b" T-909 owner "" no
     poll
     pr_open "$b" '["approved"]'
     add_item issues/7/events '{"id":700,"event":"labeled","label":{"name":"approved"},"actor":{"login":"owner","type":"User"},"created_at":"2099-01-01T00:00:00Z"}'
@@ -403,6 +507,20 @@ test_docs_only_and_denylist() {
     check "denylist: execute ran" grep -q '^/task-execute T-909 ' "$T/claude-calls.log"
     check "denylist: public change blocked" log_has 'T-909 blocked: .*denylist'
     check "denylist: no public branch pushed" bash -c "! git -C '$T/remote-public.git' rev-parse -q --verify refs/heads/$b"
+    teardown
+
+    setup
+    b=task/T-944-leakpath
+    wrapper_mode
+    printf 'secret-host\n' >"$T/denylist"
+    no_pr "$b"
+    push_brief "$b" T-944 owner "" no
+    poll
+    approve "$b" 1600
+    echo leakpath >"$T/claude-mode"
+    poll
+    check "denylist: a file name matching the denylist is blocked" log_has 'T-944 blocked: .*line\(s\) or path\(s\) matching the private denylist'
+
     teardown
 }
 
@@ -596,6 +714,229 @@ test_second_review() {
     teardown
 }
 
+test_wrapper_runner() {
+    setup
+    # Code execute as the sandbox user: API commits keep +x, deletions; dependency note; runner shown.
+    local b=task/T-930-code pub
+    wrapper_mode
+    printf 'secret-host\n' >"$T/denylist"
+    no_pr "$b"
+    push_brief "$b" T-930 owner "" no
+    poll
+    check "wrapper: plan ran through the wrapper" grep -q '^plan T-930$' "$T/wrapper-calls.log"
+    check "wrapper: Claude got the wrapper's token, not the poller's" grep -q 'oauth=wrapper-token' "$T/claude-calls.log"
+    check "wrapper: context names the runner" grep -q '^- Runner: wrapper' "$T/last-context.md"
+    check "wrapper: self-check before the run" grep -q '^check$' "$T/wrapper-calls.log"
+    check "wrapper: poller files outside the work dir" [ -f "$T/state/run/T-930/claude.json" ]
+    check "wrapper: no poller files in the work dir" bash -c "! ls '$T/work/T-930' | grep -qv -e code -e home"
+    check "S1: plan comment shows the runner" bodies_have 'Runner: `wrapper`'
+    check "API: plan pushed through the Git data API" calls_have '^POST repos/o/priv/git/commits'
+    check "API: plan commit created by the App" [ "$(git -C "$T/remote-private.git" log -1 --format=%an "$(remote_head "$b")")" = 'agent-app[bot]' ]
+    check "API: plan sha in state is the remote commit" [ "$(state T-930 .plan_sha)" = "$(remote_head "$b")" ]
+    approve "$b" 1000
+    echo code >"$T/claude-mode"
+    poll
+    pub="$(git -C "$T/remote-public.git" rev-parse -q --verify refs/heads/task/T-930)"
+    check "execute: code execute ran (not docs-only)" grep -q '^- Docs-only mode: no' "$T/last-context.md"
+    check "execute: public branch created" [ -n "$pub" ]
+    check "API: +x kept" [ "$(git -C "$T/remote-public.git" ls-tree "$pub" scripts/x.sh | cut -d' ' -f1)" = 100755 ]
+    check "API: deletion transported" bash -c "! git -C '$T/remote-public.git' cat-file -e '$pub:README.md' 2>/dev/null"
+    check "API: public commit created by the App" [ "$(git -C "$T/remote-public.git" log -1 --format=%an "$pub")" = 'agent-app[bot]' ]
+    check "API: public commit on main" [ "$(git -C "$T/remote-public.git" rev-parse "$pub^")" = "$(git -C "$T/remote-public.git" rev-parse main)" ]
+    check "R3: dependency change noted" bodies_have 'Dependency change, owner check: pyproject.toml'
+    check "execute: done" [ "$(state T-930 .phase)" = "done" ]
+    check "execute: no Verified warning when signed" bash -c "! grep -q 'not shown as Verified' '$T/gh/bodies.log'"
+    teardown
+}
+
+test_fail_closed() {
+    setup
+    wrapper_mode
+    : >"$T/wrapper-broken"
+    no_pr task/T-931-broken
+    push_brief task/T-931-broken T-931 owner
+    poll
+    check "fail closed: broken wrapper -> blocked" log_has 'T-931 blocked: .*sandbox wrapper self-check failed'
+    check "fail closed: reason names the problem" log_has 'sandbox user missing'
+    check "fail closed: no Claude run" claude_runs 0
+    teardown
+
+    setup
+    # direct runner + code brief: execute refused even with EXECUTE_DOCS_ONLY=0
+    sed -i 's/^EXECUTE_DOCS_ONLY=1/EXECUTE_DOCS_ONLY=0/' "$T/conf"
+    direct_mode
+    no_pr task/T-932-direct
+    push_brief task/T-932-direct T-932 owner "" no
+    poll
+    approve task/T-932-direct 1100
+    poll
+    check "fail closed: direct runner refuses a code execute" log_has 'T-932 blocked: Execute refused: runner `direct`, execute runs need the sandbox wrapper'
+    check "fail closed: no execute run" bash -c "! grep -q task-execute '$T/claude-calls.log'"
+    teardown
+
+    setup
+    # M1: direct runner + docs-only brief: no execute run either (execute settings allow running tests)
+    direct_mode
+    no_pr task/T-942-direct
+    push_brief task/T-942-direct T-942 owner "" yes
+    poll
+    check "M1: direct runner still plans, with the poller's own token" grep -q 'oauth=fake-claude-token' "$T/claude-calls.log"
+    approve task/T-942-direct 1500
+    poll
+    check "M1: direct runner refuses a docs-only execute" log_has 'T-942 blocked: Execute refused: runner `direct`'
+    check "M1: no execute run" bash -c "! grep -q task-execute '$T/claude-calls.log'"
+    teardown
+
+    setup
+    wrapper_mode
+    : >"$T/wrapper-refuse-run"
+    no_pr task/T-933-refuse
+    push_brief task/T-933-refuse T-933 owner
+    poll
+    check "fail closed: wrapper refusal blocks at once" log_has 'T-933 blocked: .*sandbox wrapper refused or flagged the run \(exit 65'
+    teardown
+
+    setup
+    wrapper_mode
+    : >"$T/wrapper-refuse-prepare"
+    no_pr task/T-934-prep
+    push_brief task/T-934-prep T-934 owner
+    poll
+    check "fail closed: prepare refused -> no run" log_has 'T-934 could not prepare the work dir'
+    check "fail closed: prepare refused -> no Claude" claude_runs 0
+    teardown
+}
+
+test_required_denies_per_kind() {
+    setup
+    wrapper_mode
+    # execute settings with the plan list only: lacks wget/docker/ssh/.claude denies -> execute refused
+    (cd "$T/arch" && settings_fixture "${PLAN_DENIES}" >claude/headless/settings-execute.json && git add -A &&
+        git commit -qm weak && git push -q origin main)
+    git -C "$T/main/private" pull -q
+    no_pr task/T-935-deny
+    push_brief task/T-935-deny T-935 owner "" no
+    poll
+    check "denies: plan runs with the plan list" log_has 'T-935 plan published'
+    approve task/T-935-deny 1200
+    poll
+    check "denies: execute settings without the execute list -> blocked" log_has 'T-935 blocked: .*settings for execute .*lack the required deny rules'
+    teardown
+}
+
+test_api_guards() {
+    setup
+    local b=task/T-936-tree before
+    no_pr "$b"
+    push_brief "$b" T-936 owner
+    before="$(remote_head "$b")"
+    : >"$T/gh/tree-mismatch"
+    poll
+    check "API: tree mismatch -> blocked" log_has 'T-936 blocked: .*remote tree differs from the checked tree'
+    check "API: tree mismatch -> nothing pushed" [ "$(remote_head "$b")" = "$before" ]
+    check "API: tree mismatch -> no commit created" calls_lack '^POST repos/o/priv/git/commits'
+    teardown
+
+    setup
+    b=task/T-943-readback
+    no_pr "$b"
+    push_brief "$b" T-943 owner
+    before="$(remote_head "$b")"
+    : >"$T/gh/commit-mismatch"
+    poll
+    check "API: read-back mismatch -> blocked" log_has "T-943 blocked: .*remote commit tree or parent differs"
+    check "API: read-back mismatch -> branch not moved" [ "$(remote_head "$b")" = "$before" ]
+    check "API: read-back mismatch -> no ref call" calls_lack '^(POST repos/o/priv/git/refs|PATCH repos/o/priv/git/refs)'
+    teardown
+
+    setup
+    b=task/T-937-race
+    no_pr "$b"
+    push_brief "$b" T-937 owner
+    printf '%s' "$b" >"$T/gh/race"
+    poll
+    check "API: concurrent push -> ref update refused" log_has 'push to task/T-937-race failed: branch task/T-937-race could not be moved'
+    check "API: concurrent push -> transient failure" log_has 'T-937 plan failed .*failure 1/2'
+    check "API: the other push is kept" [ "$(git -C "$T/remote-private.git" log -1 --format=%s "$(remote_head "$b")")" = race ]
+    teardown
+
+    setup
+    b=task/T-938-unsigned
+    no_pr "$b"
+    push_brief "$b" T-938 owner
+    : >"$T/gh/unverified"
+    poll
+    check "API: unverified -> published anyway" log_has 'T-938 plan published'
+    check "API: unverified -> warning in the comment" bodies_have 'is not shown as Verified (unsigned)'
+    teardown
+
+    setup
+    b=task/T-939-gh
+    wrapper_mode
+    printf 'secret-host\n' >"$T/denylist"
+    no_pr "$b"
+    push_brief "$b" T-939 owner "" no
+    poll
+    approve "$b" 1300
+    echo github >"$T/claude-mode"
+    poll
+    check "R3: .github/ in the public change -> blocked" log_has 'T-939 blocked: .*forbidden path .*\.github/workflows/ci\.yml'
+    check "R3: no public branch" bash -c "! git -C '$T/remote-public.git' rev-parse -q --verify refs/heads/task/T-939"
+    teardown
+
+    setup
+    b=task/T-940-docs
+    wrapper_mode
+    printf 'secret-host\n' >"$T/denylist"
+    no_pr "$b"
+    push_brief "$b" T-940 owner "" yes
+    poll
+    approve "$b" 1400
+    echo code >"$T/claude-mode"
+    poll
+    check "docs only: marked brief may not change the public repo" log_has 'T-940 blocked: .*docs-only run, but the public checkout changed'
+    teardown
+}
+
+test_api_commit_unit() {
+    setup
+    # sb_api_commit on its own: refuses a symlink entry before any API call
+    local m="$T/unit.git" base new rc=0
+    git clone -q --bare "$T/remote-public.git" "$m"
+    base="$(git -C "$m" rev-parse main)"
+    export GIT_INDEX_FILE="$T/unit-index"
+    git --git-dir="$m" read-tree "$base"
+    printf '120000 %s\tlink\n' "$(printf '/etc/passwd' | git --git-dir="$m" hash-object -w --stdin)" |
+        git --git-dir="$m" update-index --index-info
+    new="$(GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.invalid GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.invalid \
+        git --git-dir="$m" commit-tree "$(git --git-dir="$m" write-tree)" -p "$base" -m link)"
+    unset GIT_INDEX_FILE
+    : >"$T/gh/calls.log"
+    PATH="$T/bin:$PATH" bash -c 'source "$1/scripts/sb-common.sh"; TOKEN=x; sb_api_commit o/pub "$2" "$3" "$4" probe/x; rc=$?; echo "$API_ERR"; exit $rc' \
+        _ "${ROOT}" "$m" "$base" "$new" >"$T/last.log" 2>&1 || rc=$?
+    check "API unit: symlink entry refused (3)" [ "$rc" -eq 3 ]
+    check "API unit: reason" log_has 'file mode 120000 is not allowed'
+    check "API unit: no blob/tree/commit call" calls_lack 'git/(blobs|trees|commits)'
+    teardown
+}
+
+test_probe() {
+    setup
+    SB_POLL_CONF="$T/conf" PATH="$T/bin:$PATH" bash "${ROOT}/scripts/sb-commit-probe.sh" >"$T/last.log" 2>&1
+    check "probe: exit 0" [ $? -eq 0 ]
+    check "probe: reports the signing result" log_has '^verified=true reason=valid'
+    check "probe: mode kept" log_has '^ok +mode 100755 kept'
+    check "probe: deletions and empty file" log_has '^ok +existing branch moved, deletions and empty file transported'
+    check "probe: GitHub refuses a non-fast-forward" log_has '^ok +stale parent refused by GitHub'
+    check "probe: stale parent refused locally" log_has '^ok +stale parent refused locally'
+    check "probe: symlink refused" log_has '^ok +symlink refused'
+    check "probe: branch removed" bash -c "! git -C '$T/remote-private.git' rev-parse -q --verify refs/heads/probe/sb-commit-probe"
+    : >"$T/gh/unverified"
+    SB_POLL_CONF="$T/conf" PATH="$T/bin:$PATH" bash "${ROOT}/scripts/sb-commit-probe.sh" >"$T/last.log" 2>&1
+    check "probe: unsigned commits are reported" log_has '^verified=false reason=unsigned'
+    teardown
+}
+
 test_token_jwt
 test_ignores
 test_full_flow
@@ -607,6 +948,12 @@ test_hardening
 test_revise_variants
 test_recovery
 test_second_review
+test_wrapper_runner
+test_fail_closed
+test_required_denies_per_kind
+test_api_guards
+test_api_commit_unit
+test_probe
 
 printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
 [[ ${FAIL} -eq 0 ]]

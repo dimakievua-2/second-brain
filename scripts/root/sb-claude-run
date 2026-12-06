@@ -1,0 +1,343 @@
+#!/bin/bash
+# Root wrapper: runs one headless Claude run as the sandbox user in a transient systemd unit.
+#
+# Installed root-owned (0755) at /usr/local/sbin/sb-claude-run. The agent user may call it through exactly
+# one sudoers rule. It trusts nothing from the caller: no environment, no paths, no extra arguments.
+#
+#   sb-claude-run check              self-check of users, files, sysctl; prints "ok"
+#   sb-claude-run prepare T-NNN      create (or take back) the task dir <work root>/T-NNN for the agent user
+#   sb-claude-run reset   T-NNN      stop a left-over run and give the task dir back to the agent user
+#   sb-claude-run plan    T-NNN      run "/task-plan T-NNN" as the sandbox user
+#   sb-claude-run execute T-NNN      run "/task-execute T-NNN" as the sandbox user
+#
+# Every path and limit comes from the root-owned config WRAPPER_CONF (see wrapper.conf.example).
+# Exit codes: 0/1/124… = Claude's own result, 64 usage, 65 task dir check, 66 steering copy,
+# 67 config/self-check, 69 a sandbox process is left, 70 set-uid/set-gid file found, 75 busy.
+set -euo pipefail
+umask 022
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+WRAPPER_CONF=/etc/sb-agent/wrapper.conf # fixed; tests override it after sourcing
+CONF_OWNER_UID=0                        # the config must belong to this uid
+LOCK_FILE=/run/sb-claude.lock
+COPY_MAX_BYTES=$((64 * 1024 * 1024))
+
+log() { printf 'sb-claude-run: %s\n' "$*" >&2; }
+fail() { # code message
+    log "$2"
+    exit "$1"
+}
+
+# ------------------------------------------------------------------ arguments (before anything else)
+validate_args() { # "$@" -> sets MODE TASK; returns 64 on any deviation
+    MODE="" TASK=""
+    [[ $# -ge 1 && $1 =~ ^(plan|execute|prepare|reset|check)$ ]] || return 64
+    MODE=$1
+    if [[ $MODE == check ]]; then
+        [[ $# -eq 1 ]] || return 64
+        return 0
+    fi
+    [[ $# -eq 2 && $2 =~ ^T-[0-9]{3}$ ]] || return 64
+    TASK=$2
+}
+
+# ------------------------------------------------------------------ config
+load_conf() {
+    local st
+    [[ -f ${WRAPPER_CONF} && ! -L ${WRAPPER_CONF} ]] || fail 67 "config missing: ${WRAPPER_CONF}"
+    st="$(stat -c '%u %a' "${WRAPPER_CONF}")"
+    [[ ${st%% *} == "${CONF_OWNER_UID}" ]] || fail 67 "config not owned by uid ${CONF_OWNER_UID}"
+    (((8#${st##* } & 8#022) == 0)) || fail 67 "config writable by group/others"
+    # shellcheck source=/dev/null
+    source "${WRAPPER_CONF}"
+    local v
+    for v in AGENT_USER CLAUDE_USER WORK_ROOT STEER_SOURCE RUN_ROOT CLAUDE_BIN UV_BIN PYTHON_DIR \
+        TOKEN_FILE INNER PLAN_LIMIT EXECUTE_LIMIT MEMORY_MAX TASKS_MAX CPU_QUOTA; do
+        [[ -n ${!v:-} ]] || fail 67 "config value missing: $v"
+    done
+    [[ ${PLAN_LIMIT} =~ ^[0-9]+$ && ${EXECUTE_LIMIT} =~ ^[0-9]+$ ]] || fail 67 "limits must be seconds"
+    [[ ${AGENT_USER} != "${CLAUDE_USER}" ]] || fail 67 "agent and sandbox user must differ"
+    [[ "$(realpath -e "${WORK_ROOT}" 2>/dev/null)" == "${WORK_ROOT}" ]] || fail 67 "work root is not a canonical path"
+    BIN_DIR="$(dirname "${CLAUDE_BIN}")"
+    PROTECTED_PATHS="${PROTECTED_PATHS:-}"
+    EXTRA_IP_DENY="${EXTRA_IP_DENY:-}"
+    [[ ${EXTRA_IP_DENY} =~ ^[0-9a-fA-F:./\ ]*$ ]] || fail 67 "EXTRA_IP_DENY may hold only addresses/prefixes"
+}
+
+# ------------------------------------------------------------------ checks
+owner_of() { stat -c '%U' -- "$1"; }
+
+# Root-owned, not writable by group/others, not a symlink.
+root_only() { # path type(f|d)
+    [[ ! -L $1 && -e $1 ]] || return 1
+    [[ $2 == f && -f $1 ]] || [[ $2 == d && -d $1 ]] || return 1
+    local st
+    st="$(stat -c '%u %a' -- "$1")"
+    [[ ${st%% *} == "${CONF_OWNER_UID}" ]] && (((8#${st##* } & 8#022) == 0))
+}
+
+# The task dir and the mount points inside it are real directories/files at the expected place, owned
+# by one of the given users. Returns 65 on any doubt. Called before and after every ownership change.
+check_task_dir() { # owners (space separated)
+    local d="${WORK_ROOT}/${TASK}" o p
+    [[ -d $d && ! -L $d ]] || {
+        log "task dir is not a real directory"
+        return 65
+    }
+    [[ "$(realpath -e -- "$d")" == "$d" ]] || {
+        log "task dir resolves elsewhere"
+        return 65
+    }
+    o="$(owner_of "$d")"
+    [[ " $1 " == *" $o "* ]] || {
+        log "task dir owned by ${o}"
+        return 65
+    }
+    for p in code home code/.claude; do
+        [[ -d $d/$p && ! -L $d/$p ]] || {
+            log "${p} is not a real directory"
+            return 65
+        }
+    done
+    [[ -f $d/code/CLAUDE.md && ! -L $d/code/CLAUDE.md ]] || {
+        log "code/CLAUDE.md is not a regular file"
+        return 65
+    }
+}
+
+sandbox_procs() { pgrep -u "${CLAUDE_USER}" >/dev/null 2>&1; }
+
+# Wait until no process of the sandbox user is left (the unit kills its cgroup on exit).
+wait_no_procs() {
+    for _ in $(seq 1 30); do
+        sandbox_procs || return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Report set-uid/set-gid files (S3). Returns 70 if any were found. Detection only: root never chmods a
+# path inside the tree (it could be swapped for a symlink); the chown in give_back clears the bits.
+setid_check() {
+    local d="${WORK_ROOT}/${TASK}" n
+    n="$(find "$d" -xdev -type f -perm /6000 -print 2>/dev/null | wc -l)"
+    [[ $n -eq 0 ]] && return 0
+    log "${n} set-uid/set-gid file(s) in the task dir (bits are cleared by the hand-back chown)"
+    return 70
+}
+
+# Hand the whole task dir to the agent user (no symlink following). chown clears set-uid/set-gid bits
+# of regular files. The task dir itself (checked: real dir, root-owned parent) is reset to 0700.
+give_back() {
+    chown -R -P -h "${AGENT_USER}:${AGENT_USER}" -- "${WORK_ROOT}/${TASK}" &&
+        chmod 0700 -- "${WORK_ROOT}/${TASK}"
+}
+
+self_check() {
+    local errs=() p g
+    [[ $EUID -eq 0 ]] || errs+=("not running as root")
+    getent passwd "${AGENT_USER}" >/dev/null || errs+=("agent user missing")
+    getent passwd "${CLAUDE_USER}" >/dev/null || errs+=("sandbox user missing")
+    g="$(id -G "${CLAUDE_USER}" 2>/dev/null || true)"
+    [[ -n $g && $g != *" "* ]] || errs+=("sandbox user has extra groups")
+    root_only "${WORK_ROOT}" d || errs+=("work root not root-owned")
+    root_only "${INNER}" f || errs+=("inner script not root-owned")
+    root_only "${CLAUDE_BIN}" f || errs+=("claude binary not root-owned")
+    root_only "${UV_BIN}" f || errs+=("uv binary not root-owned")
+    root_only "${PYTHON_DIR}" d || errs+=("python dir not root-owned")
+    [[ "$(stat -c '%u %a' -- "${TOKEN_FILE}" 2>/dev/null)" == "${CONF_OWNER_UID} 600" ]] || errs+=("token file not root 0600")
+    [[ "$(cat /proc/sys/fs/protected_hardlinks 2>/dev/null)" == 1 ]] || errs+=("fs.protected_hardlinks != 1")
+    [[ "$(cat /proc/sys/fs/protected_symlinks 2>/dev/null)" == 1 ]] || errs+=("fs.protected_symlinks != 1")
+    command -v systemd-run >/dev/null || errs+=("systemd-run missing")
+    local i=0
+    for p in ${PROTECTED_PATHS}; do
+        i=$((i + 1))
+        if runuser -u "${CLAUDE_USER}" -- test -r "$p" 2>/dev/null; then
+            errs+=("sandbox user can read protected path #${i}")
+        fi
+    done
+    if [[ ${#errs[@]} -gt 0 ]]; then
+        printf 'not ok: %s\n' "${errs[@]}"
+        return 67
+    fi
+    echo ok
+}
+
+# ------------------------------------------------------------------ steering copy (R2)
+# claude/ and CLAUDE.md are read AS THE AGENT USER and only written by root into a fresh root-owned dir.
+# Only regular files and directories are accepted (no symlinks, hard links, FIFOs, devices).
+steer_copy() {
+    local dst="${RUN_ROOT}/${TASK}" tarf="${RUN_ROOT}/${TASK}.tar" bad
+    install -d -m 0755 -o root -g root "${RUN_ROOT}"
+    rm -rf -- "${dst}" "${tarf}"
+    install -d -m 0755 -o root -g root "${dst}"
+    (cd / && runuser -u "${AGENT_USER}" -- env -i PATH=/usr/bin:/bin \
+        tar -C "${STEER_SOURCE}" -cf - -- claude CLAUDE.md 8>&-) | head -c $((COPY_MAX_BYTES + 1)) >"${tarf}" || {
+        log "could not read claude/ and CLAUDE.md as ${AGENT_USER}"
+        return 66
+    }
+    [[ "$(stat -c %s "${tarf}")" -le ${COPY_MAX_BYTES} ]] || {
+        log "steering copy too large"
+        return 66
+    }
+    bad="$(tar --quoting-style=escape -tvf "${tarf}" | cut -c1 | grep -vc '^[-d]$' || true)"
+    if [[ ${bad} -ne 0 ]]; then
+        log "steering source contains ${bad} entr(y/ies) that are not regular files or directories"
+        return 66
+    fi
+    tar -C "${dst}" -xf "${tarf}" --no-same-owner --no-same-permissions || return 66
+    rm -f -- "${tarf}"
+    if [[ -n "$(find "${dst}" ! -type f ! -type d -print -quit)" ]]; then
+        log "steering copy contains something other than files and directories"
+        return 66
+    fi
+    chmod -R u-s,g-s,go-w -- "${dst}"
+    [[ -f ${dst}/claude/headless/settings-${MODE}.json && -f ${dst}/CLAUDE.md ]] || {
+        log "headless settings for ${MODE} or CLAUDE.md missing in the steering copy"
+        return 66
+    }
+}
+
+# ------------------------------------------------------------------ the unit
+unit_args() { # -> UNIT_ARGS array
+    local d="${WORK_ROOT}/${TASK}" s="${RUN_ROOT}/${TASK}" limit
+    limit="${PLAN_LIMIT}"
+    [[ ${MODE} == execute ]] && limit="${EXECUTE_LIMIT}"
+    UNIT_ARGS=(
+        --quiet --wait --pipe --collect
+        "--unit=sb-claude-${TASK}"
+        "--uid=${CLAUDE_USER}" "--gid=${CLAUDE_USER}"
+        -p "WorkingDirectory=${d}/code"
+        -p "RuntimeMaxSec=$((limit + 120))" -p TimeoutStopSec=30
+        -p "MemoryMax=${MEMORY_MAX}" -p MemorySwapMax=0 -p "TasksMax=${TASKS_MAX}" -p "CPUQuota=${CPU_QUOTA}"
+        -p LimitFSIZE=1G -p UMask=0022
+        -p NoNewPrivileges=yes -p RestrictSUIDSGID=yes -p "CapabilityBoundingSet="
+        -p ProtectSystem=strict -p ProtectHome=yes
+        -p "TemporaryFileSystem=$(dirname "${WORK_ROOT}"):ro"
+        -p "BindPaths=${d} ${d}/code" -p "ReadWritePaths=${d}"
+        -p "BindReadOnlyPaths=${s}/claude:${d}/code/.claude ${s}/CLAUDE.md:${d}/code/CLAUDE.md"
+        -p "InaccessiblePaths=-/srv/secondbrain -/run/docker.sock -/var/run/docker.sock -/run/containerd -/var/snap/lxd -/run/snapd.socket -/run/snapd-snap.socket"
+        -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateIPC=yes
+        -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
+        -p ProtectClock=yes -p ProtectHostname=yes -p RestrictNamespaces=yes
+        -p ProtectProc=invisible -p SystemCallArchitectures=native -p LockPersonality=yes -p RestrictRealtime=yes
+        -p "IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7${EXTRA_IP_DENY:+ ${EXTRA_IP_DENY}}"
+        -p "IPAddressAllow=127.0.0.53/32"
+        -p "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"
+        -p "LoadCredential=claude-token:${TOKEN_FILE}"
+        --setenv="HOME=${d}/home"
+        --setenv="PATH=${BIN_DIR}:/usr/bin:/bin"
+        --setenv=LANG=C.UTF-8
+        --setenv=TZ=UTC
+        --setenv=UV_LOCKED=1
+        --setenv=UV_PYTHON_DOWNLOADS=never
+        --setenv="UV_PYTHON_INSTALL_DIR=${PYTHON_DIR}"
+        --setenv="UV_CACHE_DIR=${d}/home/.cache/uv"
+        --setenv="UV_PROJECT_ENVIRONMENT=${d}/home/venv"
+        --setenv=DISABLE_AUTOUPDATER=1
+        --setenv="SB_TIME_LIMIT=${limit}"
+        --setenv="SB_SETTINGS=${s}/claude/headless/settings-${MODE}.json"
+        --
+        "${INNER}" "${MODE}" "${TASK}"
+    )
+}
+
+# Stop a left-over unit, wait for its processes, then take the task dir back for the agent user.
+take_back() {
+    systemctl stop "sb-claude-${TASK}.service" >/dev/null 2>&1 || true
+    wait_no_procs || fail 69 "a process of ${CLAUDE_USER} is still running; the task dir stays locked"
+    [[ -e ${WORK_ROOT}/${TASK} || -L ${WORK_ROOT}/${TASK} ]] || return 0
+    check_task_dir_base "${AGENT_USER} ${CLAUDE_USER}" || exit 65
+    local rc=0
+    setid_check || rc=$?
+    give_back
+    return "${rc}"
+}
+
+# Lighter check for prepare/reset: only the task dir itself (mount points may not exist yet).
+check_task_dir_base() { # owners
+    local d="${WORK_ROOT}/${TASK}" o
+    [[ -d $d && ! -L $d && "$(realpath -e -- "$d")" == "$d" ]] || {
+        log "task dir is not a real directory at the expected path"
+        return 65
+    }
+    o="$(owner_of "$d")"
+    [[ " $1 " == *" $o "* ]] || {
+        log "task dir owned by ${o}"
+        return 65
+    }
+}
+
+do_prepare() {
+    local d="${WORK_ROOT}/${TASK}"
+    if [[ -L $d || (-e $d && ! -d $d) ]]; then
+        fail 65 "task dir exists but is not a directory"
+    fi
+    if [[ -d $d ]]; then
+        take_back || exit $?
+        return 0
+    fi
+    install -d -o "${AGENT_USER}" -g "${AGENT_USER}" -m 0700 "$d"
+}
+
+do_run() {
+    local rc=0
+    check_task_dir "${AGENT_USER}" || exit 65
+    sandbox_procs && fail 69 "a process of ${CLAUDE_USER} is already running"
+    steer_copy || exit $?
+    # From here on the dir must go back to the agent user, whatever happens.
+    trap 'cleanup_run' EXIT
+    trap 'exit 143' TERM HUP INT
+    chown -R -P -h "${CLAUDE_USER}:${CLAUDE_USER}" -- "${WORK_ROOT}/${TASK}"
+    # Lock the agent user out: the dir itself (checked, root-owned parent) by root, the contents by the
+    # sandbox user (who owns them now), so modes the agent set earlier (e.g. 0777) don't keep it in.
+    chmod 0700 -- "${WORK_ROOT}/${TASK}"
+    runuser -u "${CLAUDE_USER}" -- env -i PATH=/usr/bin:/bin chmod -R go-w -- "${WORK_ROOT}/${TASK}" 8>&-
+    check_task_dir "${CLAUDE_USER}" || exit 65
+    unit_args
+    # In the background, so a TERM from the caller runs the trap at once (cleanup stops the unit).
+    systemd-run "${UNIT_ARGS[@]}" </dev/null 8>&- &
+    wait $! || rc=$?
+    exit "${rc}"
+}
+
+# EXIT trap of a run: hand back only when no sandbox process is left; report set-uid files.
+cleanup_run() {
+    local rc=$? post=0
+    trap - EXIT
+    if sandbox_procs; then systemctl stop "sb-claude-${TASK}.service" >/dev/null 2>&1 || true; fi
+    if ! wait_no_procs; then
+        log "a process of ${CLAUDE_USER} is still running; the task dir is not handed back"
+        exit 69
+    fi
+    setid_check || post=$?
+    give_back || post=65
+    rm -rf -- "${RUN_ROOT:?}/${TASK}"
+    [[ ${post} -ne 0 ]] && exit "${post}"
+    exit "${rc}"
+}
+
+main() {
+    validate_args "$@" || fail 64 "usage: sb-claude-run check | {prepare|reset|plan|execute} T-NNN"
+    [[ $EUID -eq 0 ]] || fail 67 "must run as root"
+    load_conf
+    if [[ ${MODE} == check ]]; then
+        self_check
+        return
+    fi
+    exec 8>"${LOCK_FILE}"
+    flock -w 10 8 || fail 75 "another run holds the lock"
+    case ${MODE} in
+    prepare) do_prepare ;;
+    reset) take_back ;;
+    plan | execute)
+        self_check >/dev/null || fail 67 "self-check failed; run: sb-claude-run check"
+        do_run
+        ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

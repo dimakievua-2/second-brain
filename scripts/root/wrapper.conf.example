@@ -1,0 +1,31 @@
+# Config of the root wrapper sb-claude-run. Install as /etc/sb-agent/wrapper.conf, owner root, mode 0644.
+# Sourced by bash as root: keep it root-owned and not writable by anyone else (the wrapper checks).
+
+AGENT_USER="<agent-user>"           # runs the poller, owns the GitHub App key; calls the wrapper via sudo
+                                    # (its primary group must have the same name, as with adduser)
+CLAUDE_USER="<sandbox-user>"        # runs Claude; no sudo, no extra groups, no home
+
+WORK_ROOT="/var/lib/sb-agent/work"  # root:root 0755; one dir per task, made by `sb-claude-run prepare`
+STEER_SOURCE="<agent-home>/sb/main/private"   # main checkout with claude/ and CLAUDE.md (read as AGENT_USER);
+                                              # must be the poller's SB_MAIN_PRIVATE (it checks the deny rules there)
+RUN_ROOT="/run/sb-claude"           # root-owned read-only copies of claude/ and CLAUDE.md per run
+
+CLAUDE_BIN="/opt/sb-agent/bin/claude"   # root-owned copies, updated by the owner
+UV_BIN="/opt/sb-agent/bin/uv"
+PYTHON_DIR="/opt/sb-agent/python"       # uv-managed Python (UV_PYTHON_INSTALL_DIR), root-owned
+TOKEN_FILE="/etc/sb-agent/claude-token" # root 0600; handed to the run as a systemd credential
+INNER="/usr/local/libexec/sb-claude-inner"
+
+# Limits per run (seconds) and resources of the unit.
+PLAN_LIMIT=1200
+EXECUTE_LIMIT=3600
+MEMORY_MAX="6G"
+TASKS_MAX=512
+CPU_QUOTA="250%"
+
+# Extra destinations the sandbox may not reach, on top of localhost, link-local and private ranges:
+# the LAN's global IPv6 prefix and the host's own public addresses (anything listening on all interfaces).
+EXTRA_IP_DENY="<lan-ipv6-prefix>/64"
+
+# Paths the sandbox user must not be able to read; `sb-claude-run check` fails if it can.
+PROTECTED_PATHS="<agent-home> <owner-home> /srv/secondbrain"

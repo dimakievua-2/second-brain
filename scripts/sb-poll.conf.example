@@ -16,21 +16,30 @@ APP_INSTALLATION_ID="<installation-id>"
 APP_KEY_FILE="$HOME/.config/sb-poller/app.pem"
 APP_REPOS="<private-repo> <public-repo>"   # token is limited to these repo names
 
-# Claude Code token from `claude setup-token` (file mode 600).
-CLAUDE_TOKEN_FILE="$HOME/.config/sb-poller/claude-token"
+# How Claude runs:
+#   wrapper (default): as a separate sandbox user through the root wrapper (scripts/root/sb-claude-run,
+#                      one sudoers rule). The wrapper holds the Claude token and the binaries.
+#   direct (legacy):   as this user. Plan runs only; execute runs are refused.
+#CLAUDE_RUNNER=wrapper
+#CLAUDE_WRAPPER=/usr/local/sbin/sb-claude-run
+# Only for CLAUDE_RUNNER=direct: Claude Code token from `claude setup-token` (file mode 600) and binary.
+#CLAUDE_TOKEN_FILE="$HOME/.config/sb-poller/claude-token"
 #CLAUDE_BIN="$HOME/.local/bin/claude"
 
 # Paths (defaults shown).
 #SB_MAIN="$HOME/sb/main"
 #SB_MAIN_PUBLIC="$SB_MAIN/public"     # main checkout of PUBLIC_REPO (scripts come from here)
 #SB_MAIN_PRIVATE="$SB_MAIN/private"   # main checkout of PRIVATE_REPO (claude/, CLAUDE.md come from here)
-#SB_WORK="$HOME/sb/work"        # per-task work dirs and bare mirrors
+#SB_WORK="$HOME/sb/work"        # per-task work dirs; wrapper mode: the wrapper's WORK_ROOT
+#SB_MIRROR="$HOME/sb/mirror"    # the poller's bare mirrors (never inside SB_WORK)
 #SB_STATE_DIR="$HOME/.local/state/sb-poller"
 #PUBLIC_DENYLIST="$HOME/.config/sb-poller/public-denylist"   # one fixed string per line, never in a repo
 
-# Limits (defaults shown).
+# Limits (defaults shown). In wrapper mode the wrapper's own limits apply; these are a backstop
+# (the poller adds 10 minutes on top).
 #PLAN_TIMEOUT=20m
 #EXECUTE_TIMEOUT=60m
 #SB_POLL_INTERVAL=300
-# 1 = execute runs may change only docs in the private repo (until Claude runs as a separate user).
-#EXECUTE_DOCS_ONLY=1
+#MIN_FREE_GB=5                  # no run when the work dir has less free space
+# Emergency switch: 1 = execute runs may change only docs in the private repo, whatever the brief says.
+#EXECUTE_DOCS_ONLY=0
