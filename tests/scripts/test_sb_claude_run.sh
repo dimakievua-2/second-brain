@@ -10,6 +10,7 @@ WRAP="${ROOT}/scripts/root/sb-claude-run"
 INNER_SRC="${ROOT}/scripts/root/sb-claude-inner"
 PASS=0
 FAIL=0
+SKIP=0
 T=""
 
 ok() {
@@ -174,6 +175,75 @@ test_prepare() {
     teardown
 }
 
+test_work_root() {
+    setup
+    chmod 755 "$T/var" "$T/var/work"
+    local rc=0
+    wrap 'MODE=prepare TASK=T-360; dispatch' || rc=$?
+    check "R1: root-owned work root -> prepare works" [ "$rc" -eq 0 -a -d "$T/var/work/T-360" ]
+    local m
+    for m in prepare reset plan execute; do
+        chmod 777 "$T/var/work"
+        rc=0
+        wrap "MODE=$m TASK=T-361; dispatch" || rc=$?
+        check "R1: agent-writable work root -> ${m} refused (67)" [ "$rc" -eq 67 ]
+        check "R1: ${m}: nothing created" [ ! -e "$T/var/work/T-361" ]
+        check "R1: ${m}: nothing chowned or started" calls_lack 'T-361'
+        chmod 755 "$T/var/work"
+        chmod 777 "$T/var"
+        rc=0
+        wrap "MODE=$m TASK=T-361; dispatch" || rc=$?
+        check "R1: writable parent of the work root -> ${m} refused (67)" [ "$rc" -eq 67 ]
+        check "R1: ${m}, writable parent: nothing created" [ ! -e "$T/var/work/T-361" ]
+        check "R1: ${m}, writable parent: nothing chowned or started" calls_lack 'T-361'
+        chmod 755 "$T/var"
+    done
+    rc=0
+    wrap 'CONF_OWNER_UID=$(($(id -u) + 1)); MODE=prepare TASK=T-361; dispatch' || rc=$?
+    check "R1: work root owned by another user -> refused (67)" [ "$rc" -eq 67 ]
+    check "R1: other owner: nothing created" [ ! -e "$T/var/work/T-361" ]
+    chmod 777 "$T/var/work"
+    rc=0
+    wrap 'MODE=check; dispatch' || rc=$?
+    check "R1: check mode still reports (not refused by the work root check)" grep -q '^not ok: work root or its parent not root-owned$' "$T/out"
+    chmod 755 "$T/var/work"
+    mv "$T/var/work" "$T/var/real-work"
+    ln -s real-work "$T/var/work"
+    rc=0
+    wrap 'MODE=prepare TASK=T-361; dispatch' || rc=$?
+    check "R1: symlinked work root -> refused at config load (67)" [ "$rc" -eq 67 ]
+    check "R1: symlink: nothing created" [ ! -e "$T/var/real-work/T-361" ]
+    teardown
+}
+
+test_hardlink() {
+    setup
+    task_dir T-335
+    echo data >"$T/outside"
+    ln "$T/outside" "$T/var/work/T-335/code/linked"
+    local rc=0
+    wrap 'TASK=T-335 MODE=execute; do_run' || rc=$?
+    check "S1: hard link in the task dir -> refused (65)" [ "$rc" -eq 65 ]
+    check "S1: nothing chowned" calls_lack '^chown'
+    check "S1: no unit started" calls_lack '^systemd-run'
+    check "S1: logged" grep -q 'more than one hard link' "$T/out"
+    rm "$T/var/work/T-335/code/linked"
+    # A link made after the first check, while the agent user still owns the dir (race window).
+    rc=0
+    wrap 'TASK=T-335 MODE=execute
+        runuser() { shift 3; [[ " $* " == *" chmod "* ]] && ln "$T/outside" "$T/var/work/T-335/code/raced"; "$@"; }
+        do_run' || rc=$?
+    check "S1: hard link made during the hand-over -> refused (65)" [ "$rc" -eq 65 ]
+    check "S1: race: no unit started" calls_lack '^systemd-run'
+    check "S1: race: handed back to the agent" calls_have "^chown -R -P -h agent:agent -- $T/var/work/T-335$"
+    rm -f "$T/var/work/T-335/code/raced"
+    : >"$T/calls"
+    rc=0
+    wrap 'TASK=T-335 MODE=execute; do_run' || rc=$?
+    check "S1: without the hard link the run goes ahead" [ "$rc" -eq 0 ]
+    teardown
+}
+
 test_steer_copy() {
     setup
     task_dir T-320
@@ -318,11 +388,19 @@ test_args
 test_conf
 test_symlink_task_dir
 test_prepare
+test_work_root
+test_hardlink
 test_steer_copy
 test_run
 test_setid
 test_self_check
-test_inner
+# sb-claude-inner refuses writable settings via [[ -w ]], which is always true for root (N1).
+if [[ $EUID -eq 0 ]]; then
+    SKIP=1
+    printf 'skip inner cases: they need a normal user (root passes every -w test); run as a normal user\n'
+else
+    test_inner
+fi
 
-printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
+printf '\n%d passed, %d failed%s\n' "${PASS}" "${FAIL}" "$( ((SKIP)) && echo ', inner cases skipped (root)')"
 [[ ${FAIL} -eq 0 ]]
