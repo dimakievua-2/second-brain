@@ -12,7 +12,7 @@
 #
 # Every path and limit comes from the root-owned config WRAPPER_CONF (see wrapper.conf.example).
 # Exit codes: 0/1/124… = Claude's own result, 64 usage, 65 task dir check, 66 steering copy,
-# 67 config/self-check, 69 a sandbox process is left, 70 set-uid/set-gid file found, 75 busy.
+# 67 config/self-check/work root, 69 a sandbox process is left, 70 set-uid/set-gid file found, 75 busy.
 set -euo pipefail
 umask 022
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -106,6 +106,27 @@ check_task_dir() { # owners (space separated)
     }
 }
 
+# The work root and its parent are root-owned and not writable by group/others (R1). Checked for every
+# mode that touches a task dir, so a wrong setup can never let the agent user swap the task dir for a
+# symlink between our checks and install/chown.
+work_root_ok() {
+    root_only "${WORK_ROOT}" d && root_only "$(dirname "${WORK_ROOT}")" d
+}
+
+# A file (anything but a directory) with more than one hard link in the task dir (S1). The poller never
+# creates one; the hand-over chown would otherwise give the sandbox user a file also linked from elsewhere.
+# Checked before the hand-over and again after the agent user is locked out (no new links possible then).
+hardlink_check() {
+    local d="${WORK_ROOT}/${TASK}" hit
+    hit="$(find "$d" -xdev ! -type d -links +1 -print -quit)" || {
+        log "could not scan the task dir for hard links"
+        return 65
+    }
+    [[ -z ${hit} ]] && return 0
+    log "task dir contains a file with more than one hard link"
+    return 65
+}
+
 sandbox_procs() { pgrep -u "${CLAUDE_USER}" >/dev/null 2>&1; }
 
 # Wait until no process of the sandbox user is left (the unit kills its cgroup on exit).
@@ -141,7 +162,7 @@ self_check() {
     getent passwd "${CLAUDE_USER}" >/dev/null || errs+=("sandbox user missing")
     g="$(id -G "${CLAUDE_USER}" 2>/dev/null || true)"
     [[ -n $g && $g != *" "* ]] || errs+=("sandbox user has extra groups")
-    root_only "${WORK_ROOT}" d || errs+=("work root not root-owned")
+    work_root_ok || errs+=("work root or its parent not root-owned")
     root_only "${INNER}" f || errs+=("inner script not root-owned")
     root_only "${CLAUDE_BIN}" f || errs+=("claude binary not root-owned")
     root_only "${UV_BIN}" f || errs+=("uv binary not root-owned")
@@ -285,6 +306,7 @@ do_run() {
     local rc=0
     check_task_dir "${AGENT_USER}" || exit 65
     sandbox_procs && fail 69 "a process of ${CLAUDE_USER} is already running"
+    hardlink_check || exit 65
     steer_copy || exit $?
     # From here on the dir must go back to the agent user, whatever happens.
     trap 'cleanup_run' EXIT
@@ -295,6 +317,7 @@ do_run() {
     chmod 0700 -- "${WORK_ROOT}/${TASK}"
     runuser -u "${CLAUDE_USER}" -- env -i PATH=/usr/bin:/bin chmod -R go-w -- "${WORK_ROOT}/${TASK}" 8>&-
     check_task_dir "${CLAUDE_USER}" || exit 65
+    hardlink_check || exit 65
     unit_args
     # In the background, so a TERM from the caller runs the trap at once (cleanup stops the unit).
     systemd-run "${UNIT_ARGS[@]}" </dev/null 8>&- &
@@ -322,10 +345,15 @@ main() {
     validate_args "$@" || fail 64 "usage: sb-claude-run check | {prepare|reset|plan|execute} T-NNN"
     [[ $EUID -eq 0 ]] || fail 67 "must run as root"
     load_conf
+    dispatch
+}
+
+dispatch() {
     if [[ ${MODE} == check ]]; then
         self_check
         return
     fi
+    work_root_ok || fail 67 "work root or its parent is not root-owned or is writable by group/others"
     exec 8>"${LOCK_FILE}"
     flock -w 10 8 || fail 75 "another run holds the lock"
     case ${MODE} in
