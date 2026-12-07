@@ -5,6 +5,9 @@
 # refuses to start the container instead of creating an empty directory on the bare mountpoint.
 # Start these services with scripts/unlock_data_volume.sh, which checks the mount first.
 #
+# Services: postgres (no host port), backend (applies migrations, serves /health on 127.0.0.1:8000),
+# backend-test (profile "test", DB tests), ollama.
+#
 # Ollama keeps its (public) models outside the encrypted volume so it works without an unlock.
 
 name: secondbrain
@@ -20,8 +23,13 @@ services:
     env_file:
       - path: ${DATA_ROOT:-/srv/secondbrain}/config/.env
         required: false
-    ports:
-      - "127.0.0.1:5432:5432"
+    # No published port: only services on the secondbrain network reach PostgreSQL.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
     volumes:
       - type: bind
         source: ${DATA_ROOT:-/srv/secondbrain}/postgres
@@ -31,8 +39,50 @@ services:
     networks:
       - secondbrain
 
+  backend:
+    build:
+      context: ..
+    restart: unless-stopped
+    env_file:
+      - path: ${DATA_ROOT:-/srv/secondbrain}/config/.env
+        required: false
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - secondbrain
+
+  # DB tests: docker compose -f deploy/compose.yml --profile test run --rm backend-test
+  backend-test:
+    profiles: [test]
+    build:
+      context: ..
+      target: test
+    restart: "no"
+    env_file:
+      - path: ${DATA_ROOT:-/srv/secondbrain}/config/.env
+        required: false
+    environment:
+      SB_TEST_FROM_ENV: "1"
+    volumes:
+      - ../tests:/app/tests:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["pytest", "-p", "no:cacheprovider", "-m", "db", "tests/db"]
+    networks:
+      - secondbrain
+
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.13
     restart: unless-stopped
     environment:
       OLLAMA_HOST: ${OLLAMA_HOST:-0.0.0.0}
