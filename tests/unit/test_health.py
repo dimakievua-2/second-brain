@@ -1,0 +1,82 @@
+import logging
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
+
+from secondbrain.config import SettingsError
+from secondbrain.db.session import get_connector
+from secondbrain.main import create_app
+
+SECRET = "db-host.internal:5432 secret-pw"
+
+
+class FakeResult:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar_one(self):
+        return self.value
+
+
+class FakeConn:
+    def __init__(self, revision=None, fail_execute=False):
+        self.revision = revision
+        self.fail_execute = fail_execute
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, *_a, **_k):
+        if self.fail_execute:
+            raise OperationalError("SELECT", {}, Exception(SECRET))
+        return FakeResult(self.revision)
+
+
+def _client(connector):
+    app = create_app()
+    app.dependency_overrides[get_connector] = lambda: connector
+    return TestClient(app)
+
+
+def _raise(exc):
+    def connector():
+        raise exc
+
+    return connector
+
+
+def test_ok():
+    r = _client(lambda: FakeConn("0001_foundation")).get("/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok", "db": "ok", "schema": "0001_foundation"}
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        _raise(OperationalError("connect", {}, Exception(SECRET))),  # connect fails (500 bug)
+        lambda: FakeConn(fail_execute=True),  # fails at execute
+        _raise(SettingsError("invalid or missing environment variables: POSTGRES_PASSWORD")),
+    ],
+    ids=["connect", "execute", "settings"],
+)
+def test_degraded(connector, caplog):
+    with caplog.at_level(logging.DEBUG):
+        r = _client(connector).get("/health")
+    assert r.status_code == 503
+    assert r.json() == {"status": "degraded", "db": "unavailable"}
+    assert SECRET not in r.text
+    log = caplog.text
+    assert "db unavailable" in log
+    for part in ("db-host", "secret-pw", "5432", "postgresql"):
+        assert part not in log
+
+
+def test_connector_dependency_opens_nothing(monkeypatch):
+    for n in ("POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"):
+        monkeypatch.delenv(n, raising=False)
+    assert callable(get_connector())  # no settings read, cannot fail
