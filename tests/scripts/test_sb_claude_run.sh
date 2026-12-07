@@ -287,7 +287,7 @@ test_run() {
         '--setenv=SB_TIME_LIMIT=3600' "--setenv=HOME=$T/var/work/T-330/home"; do
         check "run: unit has ${p}" grep -qxF -- "$p" "$u"
     done
-    check "run: IP filter blocks localhost and LAN" grep -qE '^IPAddressDeny=localhost .*192\.168\.0\.0/16' "$u"
+    check "run: IP filter blocks localhost and LAN" grep -qE '^IPAddressDeny=0\.0\.0\.0/8 127\.0\.0\.0/8 ::/128 ::1/128 .*192\.168\.0\.0/16' "$u"
     check "run: .claude and CLAUDE.md bound read-only from the root copy" \
         grep -qxF "BindReadOnlyPaths=$T/run/sb-claude/T-330/claude:$T/var/work/T-330/code/.claude $T/run/sb-claude/T-330/CLAUDE.md:$T/var/work/T-330/code/CLAUDE.md" "$u"
     check "run: caller environment not passed" bash -c "! grep -q 'SB_POLL\|GH_TOKEN' '$u'"
