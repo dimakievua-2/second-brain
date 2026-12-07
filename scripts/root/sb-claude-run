@@ -243,7 +243,7 @@ unit_args() { # -> UNIT_ARGS array
         -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
         -p ProtectClock=yes -p ProtectHostname=yes -p RestrictNamespaces=yes
         -p ProtectProc=invisible -p SystemCallArchitectures=native -p LockPersonality=yes -p RestrictRealtime=yes
-        -p "IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7${EXTRA_IP_DENY:+ ${EXTRA_IP_DENY}}"
+        -p "IPAddressDeny=0.0.0.0/8 127.0.0.0/8 ::/128 ::1/128 169.254.0.0/16 fe80::/10 224.0.0.0/4 ff00::/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7${EXTRA_IP_DENY:+ ${EXTRA_IP_DENY}}"
         -p "IPAddressAllow=127.0.0.53/32"
         -p "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"
         -p "LoadCredential=claude-token:${TOKEN_FILE}"

@@ -23,7 +23,7 @@ MEMORY_MAX="6G"
 TASKS_MAX=512
 CPU_QUOTA="250%"
 
-# Extra destinations the sandbox may not reach, on top of localhost, link-local and private ranges:
+# Extra destinations the sandbox may not reach, on top of loopback, link-local, multicast and private ranges:
 # the LAN's global IPv6 prefix and the host's own public addresses (anything listening on all interfaces).
 EXTRA_IP_DENY="<lan-ipv6-prefix>/64"
 
