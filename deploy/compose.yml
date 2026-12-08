@@ -6,7 +6,8 @@
 # Start these services with scripts/unlock_data_volume.sh, which checks the mount first.
 #
 # Services: postgres (no host port), backend (applies migrations, serves /health on 127.0.0.1:8000),
-# backend-test (profile "test", DB tests), ollama.
+# backend-test (profile "test", DB tests), ollama, simplex (SimpleX CLI, private network "chat",
+# data in ${DATA_ROOT}/simplex owned by uid 10002).
 #
 # Ollama keeps its (public) models outside the encrypted volume so it works without an unlock.
 
@@ -57,8 +58,34 @@ services:
       timeout: 5s
       retries: 6
       start_period: 20s
+    # No depends_on simplex: the API and /health work without the bot.
     networks:
       - secondbrain
+      - chat
+
+  # SimpleX CLI with its WebSocket API (no authentication!). No published port; reachable only on
+  # the private "chat" network (backend + simplex). Outbound internet is needed for the relays.
+  simplex:
+    build:
+      context: simplex
+    restart: unless-stopped
+    environment:
+      SIMPLEX_BOT_NAME: ${SIMPLEX_BOT_NAME:-Second Brain}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
+    volumes:
+      - type: bind
+        source: ${DATA_ROOT:-/srv/secondbrain}/simplex
+        target: /data
+        bind:
+          create_host_path: false
+    # If the CLI exits on stdin EOF (see entrypoint), add: stdin_open: true and tty: true
+    networks:
+      - chat
 
   # DB tests: docker compose -f deploy/compose.yml --profile test run --rm backend-test
   backend-test:
@@ -100,3 +127,5 @@ services:
 networks:
   secondbrain:
     name: secondbrain
+  chat:
+    name: chat

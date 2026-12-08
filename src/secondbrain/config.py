@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     postgres_host: str = "postgres"
     postgres_port: int = 5432
     app_timezone: str = "Europe/Berlin"
+    simplex_enabled: bool = True
+    simplex_ws_url: str = "ws://simplex:5225"
 
     def database_url(self, database: str | None = None) -> URL:
         """SQLAlchemy URL; the password is quoted by SQLAlchemy, never concatenated."""

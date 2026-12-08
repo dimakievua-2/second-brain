@@ -28,9 +28,14 @@ def test_offline_sql(monkeypatch):
         "uuidv7()",
         "ix_job_status_run_after",
         "'pending','running','done','failed','cancelled'",
+        "CREATE TABLE channel_message",
+        "uq_channel_message_channel_external_id",
+        "CREATE TABLE simplex_pairing",
+        "uq_simplex_pairing_kind_active",
+        "WHERE state IN ('requested','invited')",
     ):
         assert needle in sql, needle
 
 
 def test_single_head():
-    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0001_foundation"]
+    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0003_simplex_pairing"]
