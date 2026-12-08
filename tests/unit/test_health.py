@@ -52,7 +52,38 @@ def _raise(exc):
 def test_ok():
     r = _client(lambda: FakeConn("0001_foundation")).get("/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "db": "ok", "schema": "0001_foundation"}
+    assert r.json() == {
+        "status": "ok",
+        "db": "ok",
+        "schema": "0001_foundation",
+        "simplex": "disabled",
+    }
+
+
+class FakeRunner:
+    def __init__(self, status):
+        self.status = status
+
+
+@pytest.mark.parametrize("status", ["connected", "disconnected", "not_paired"])
+def test_simplex_field_follows_runner(status):
+    app = create_app()
+    app.dependency_overrides[get_connector] = lambda: lambda: FakeConn("0003_simplex_pairing")
+    app.state.simplex_runner = FakeRunner(status)
+    r = TestClient(app).get("/health")
+    assert r.status_code == 200
+    assert r.json()["simplex"] == status
+
+
+def test_simplex_does_not_change_http_status_when_db_down():
+    app = create_app()
+    app.dependency_overrides[get_connector] = lambda: _raise(
+        OperationalError("connect", {}, Exception(SECRET))
+    )
+    app.state.simplex_runner = FakeRunner("connected")
+    r = TestClient(app).get("/health")
+    assert r.status_code == 503
+    assert r.json()["simplex"] == "connected"
 
 
 @pytest.mark.parametrize(
@@ -68,7 +99,7 @@ def test_degraded(connector, caplog):
     with caplog.at_level(logging.DEBUG):
         r = _client(connector).get("/health")
     assert r.status_code == 503
-    assert r.json() == {"status": "degraded", "db": "unavailable"}
+    assert r.json() == {"status": "degraded", "db": "unavailable", "simplex": "disabled"}
     assert SECRET not in r.text
     log = caplog.text
     assert "db unavailable" in log

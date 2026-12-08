@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import Connection, text
 
@@ -17,7 +17,12 @@ router = APIRouter()
 
 
 @router.get("/health")
-def health(connect: Callable[[], Connection] = Depends(get_connector)) -> JSONResponse:
+def health(
+    request: Request, connect: Callable[[], Connection] = Depends(get_connector)
+) -> JSONResponse:
+    # Status comes from the adapter's in-memory state: no extra DB query, never fails the check.
+    runner = getattr(request.app.state, "simplex_runner", None)
+    simplex = "disabled" if runner is None else runner.status
     try:
         with connect() as conn:
             conn.execute(text("SET LOCAL statement_timeout = 2000"))
@@ -27,5 +32,10 @@ def health(connect: Callable[[], Connection] = Depends(get_connector)) -> JSONRe
         # SettingsError messages hold variable names only, so they are safe to log.
         detail = f": {exc}" if isinstance(exc, SettingsError) else ""
         logger.warning("health: db unavailable (%s%s)", type(exc).__name__, detail)
-        return JSONResponse(status_code=503, content={"status": "degraded", "db": "unavailable"})
-    return JSONResponse(content={"status": "ok", "db": "ok", "schema": revision})
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "db": "unavailable", "simplex": simplex},
+        )
+    return JSONResponse(
+        content={"status": "ok", "db": "ok", "schema": revision, "simplex": simplex}
+    )
