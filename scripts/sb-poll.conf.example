@@ -43,3 +43,10 @@ APP_REPOS="<private-repo> <public-repo>"   # token is limited to these repo name
 #MIN_FREE_GB=5                  # no run when the work dir has less free space
 # Emergency switch: 1 = execute runs may change only docs in the private repo, whatever the brief says.
 #EXECUTE_DOCS_ONLY=0
+
+# Deploy lane (label `deploy` on a merged PR of PUBLIC_REPO, set by OWNER_LOGIN): the poller runs the root
+# script SB_DEPLOY with the current sha of public main and posts the result on the PR. Off until the first
+# manual run of sb-deploy worked; while off, a `deploy` label gets one notice and stays.
+#DEPLOY_ENABLED=0
+#SB_DEPLOY=/usr/local/sbin/sb-deploy
+#DEPLOY_TIMEOUT=40m             # backstop; keep it above sb-deploy's TIME_LIMIT plus a minute

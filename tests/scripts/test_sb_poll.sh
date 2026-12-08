@@ -223,6 +223,8 @@ fail) exit 1 ;;
 esac
 if [[ $kind == /task-plan ]]; then
     [[ $mode == answer ]] || echo "plan line $(date +%s%N)" >>"private/docs/tasks/$task-plan.md"
+    # T-007: a plan with an extra part (e.g. an sb-deps block), written fresh each run
+    [[ -f $T/plan-extra ]] && { echo "plan $(date +%s%N)"; cat "$T/plan-extra"; } >"private/docs/tasks/$task-plan.md"
     echo "Plan summary for $task" >.sb-out/comment.md
     echo ready >.sb-out/verdict
     [[ $mode == extra ]] && { mkdir -p private/claude && echo x >private/claude/evil.md; }
@@ -240,6 +242,8 @@ else
     fi
     [[ $mode == github ]] && { mkdir -p .github/workflows && echo x >.github/workflows/ci.yml; }
     [[ $mode == leakpath ]] && echo x >secret-host-notes.txt
+    [[ $mode == deps || $mode == depsedit ]] && { mkdir -p src && echo 'x = 1' >src/x.py; }
+    [[ $mode == depsedit ]] && echo '# edited by hand' >>pyproject.toml
 fi
 exit 0
 EOF
@@ -252,12 +256,23 @@ EOF
     cat >>"$T/bin/sb-claude-run" <<'EOF'
 echo "$*" >>"$T/wrapper-calls.log"
 case $1 in
-check) [[ -f $T/wrapper-broken ]] && { echo "not ok: sandbox user missing"; exit 67; }; echo ok ;;
+check)
+    [[ -f $T/wrapper-broken ]] && { echo "not ok: sandbox user missing"; exit 67; }
+    if [[ -f $T/wrapper-old ]]; then echo ok; else echo "ok deps"; fi ;;
 prepare) [[ -f $T/wrapper-refuse-prepare ]] && exit 65; mkdir -p "$T/work/$2" ;;
 plan | execute)
     [[ -f $T/wrapper-refuse-run ]] && exit 65
     cd "$T/work/$2/code" || exit 65
     [[ -d .claude && ! -L .claude && -f CLAUDE.md && ! -L CLAUDE.md ]] || exit 65
+    # T-007: stand-in for the inner's dependency step (uv add for each line of deps.list)
+    if [[ $1 == execute && -f ../deps.list ]]; then
+        cp ../deps.list "$T/deps-seen"
+        [[ -f $T/deps-fail ]] && { echo "uv: no wheel for foo" >.sb-out/deps.log; exit 71; }
+        echo "# deps added" >>pyproject.toml
+        printf '\n[[package]]\nname = "foo"\nversion = "1.2.0"\n\n[[package]]\nname = "bar-dep"\nversion = "0.5"\n' >>uv.lock
+        sed -i 's/^version = "2.0"$/version = "2.1"/' uv.lock
+        sha256sum pyproject.toml uv.lock >../deps-after.sha256
+    fi
     env -i PATH="$PATH" HOME="$T/work/$2/home" CLAUDE_CODE_OAUTH_TOKEN=wrapper-token "$T/bin/claude" -p "/task-$1 $2" </dev/null ;;
 *) exit 64 ;;
 esac
@@ -280,6 +295,7 @@ push_brief() { # branch task pusher [extra-file] [docs-only yes|no]
         cd "$T/arch" || exit 1
         git switch -q main && git switch -q -c "$1"
         printf '# %s: demo brief\n\n- **Docs only:** %s\n' "$2" "${5:-yes}" >"docs/tasks/$2-demo.md"
+        if [[ -f $T/brief-extra ]]; then cat "$T/brief-extra" >>"docs/tasks/$2-demo.md"; fi
         [[ -n ${4:-} ]] && mkdir -p "$(dirname "$4")" && echo x >"$4"
         git add -A && git commit -qm "brief $2" && git push -q origin "$1"
     )
@@ -744,6 +760,7 @@ test_wrapper_runner() {
     check "API: public commit created by the App" [ "$(git -C "$T/remote-public.git" log -1 --format=%an "$pub")" = 'agent-app[bot]' ]
     check "API: public commit on main" [ "$(git -C "$T/remote-public.git" rev-parse "$pub^")" = "$(git -C "$T/remote-public.git" rev-parse main)" ]
     check "R3: dependency change noted" bodies_have 'Dependency change, owner check: pyproject.toml'
+    check "D-C: hand change without sb-deps is a warning" bodies_have 'but the plan has no `sb-deps` block'
     check "execute: done" [ "$(state T-930 .phase)" = "done" ]
     check "execute: no Verified warning when signed" bash -c "! grep -q 'not shown as Verified' '$T/gh/bodies.log'"
     teardown
@@ -937,6 +954,359 @@ test_probe() {
     teardown
 }
 
+# ------------------------------------------------------------ T-007: dependency step
+F='```'
+# deps_validate on its own (sb-poll.sh sourced): brief text, plan text, docs-only -> rc, POLICY, DEPS_LINES.
+dv() { # brief plan docs-only
+    SB_POLL_CONF="$T/conf" PATH="$T/bin:$PATH" bash -c 'source "$1"; rc=0; deps_validate "$2" "$3" "$4" || rc=$?
+        printf "rc=%s\npolicy=%s\n%s" "$rc" "${POLICY:-}" "${DEPS_LINES}"; exit 0' _ "${POLL}" "$1" "$2" "$3" >"$T/last.log" 2>&1
+}
+blk() { printf '%s\n' "text before" "${F}sb-deps" "$@" "$F" "text after"; }
+
+test_deps_validate() {
+    setup
+    dv "$(blk 'runtime foo' 'dev pytest-mock>=3')" "$(blk 'runtime foo>=1.2' '' 'dev pytest_Mock>=3.14')" 0
+    check "deps: valid blocks accepted" log_has '^rc=0$'
+    check "deps: plan lines handed on" bash -c "grep -qx 'runtime foo>=1.2' '$T/last.log' && grep -qx 'dev pytest_Mock>=3.14' '$T/last.log'"
+    dv "$(blk 'runtime foo-bar')" "$(blk 'runtime Foo_Bar>=1')" 0
+    check "deps: PEP 503 names: Foo_Bar matches foo-bar" log_has '^rc=0$'
+    dv "$(blk 'runtime psycopg')" "$(blk 'runtime psycopg[binary]>=3.3')" 0
+    check "deps: extras allowed in the plan" log_has '^rc=0$'
+    dv "$(blk 'runtime foo')" "plan without a block" 0
+    check "deps: no plan block -> no step" bash -c "grep -qx 'rc=0' '$T/last.log' && [ \"\$(wc -l <'$T/last.log')\" -eq 2 ]"
+    dv "$(blk 'runtime foo')" "$(printf '  %ssb-deps\nruntime foo>=1\n  %s\n' "$F" "$F")" 0
+    check "deps: indented fence is not a block" bash -c "grep -qx 'rc=0' '$T/last.log' && ! grep -q '^runtime' '$T/last.log'"
+
+    local -a cases=(
+        "$(blk 'runtime foo')|$(blk 'runtime foo')|0|has no version"
+        "$(blk 'runtime foo')|$(blk 'runtime bar>=1')|0|not in the brief"
+        "$(blk 'runtime foo')|$(blk 'dev foo>=1')|0|another group"
+        "$(blk 'runtime foo')|$(blk 'runtime foo>=1' 'runtime FOO>=2')|0|names a package twice"
+        "$(blk 'runtime foo' 'runtime Foo')|$(blk 'runtime foo>=1')|0|brief sb-deps line 2 names a package twice"
+        "$(blk 'runtime foo')|$(blk)|0|block is empty"
+        "$(blk 'runtime foo')|$(printf '%ssb-deps\nruntime foo>=1\n' "$F")|0|plan's sb-deps block is not closed"
+        "$(blk 'runtime foo')|$(blk 'runtime foo>=1')$(blk 'runtime foo>=1')|0|plan has more than one"
+        "$(blk 'runtime foo')$(blk 'runtime bar')|$(blk 'runtime foo>=1')|0|brief has more than one"
+        "no block|$(blk 'runtime foo>=1')|0|brief has none"
+        "$(blk 'runtime foo')|$(blk 'runtime foo>=1')|1|docs-only run"
+        "$(blk 'runtime foo bar')|$(blk 'runtime foo>=1')|0|brief sb-deps line 1 is not a valid spec"
+    )
+    local c b p d want
+    for c in "${cases[@]}"; do
+        IFS='|' read -r b p d want <<<"${c//$'\n'/$'\x1f'}"
+        dv "${b//$'\x1f'/$'\n'}" "${p//$'\x1f'/$'\n'}" "$d"
+        check "deps: refused: ${want}" bash -c "grep -qx 'rc=1' '$T/last.log' && grep -qF -- \"\$1\" '$T/last.log'" _ "$want"
+    done
+    local lines=() i
+    for i in $(seq 1 11); do lines+=("runtime p$i>=1"); done
+    dv "$(blk "${lines[@]//>=1/}")" "$(blk "${lines[@]}")" 0
+    check "deps: 11 lines refused" log_has 'more than 10 lines'
+
+    local l
+    for l in 'runtime foo>=1; id' 'runtime $(id)>=1' 'runtime `id`>=1' 'runtime --index-url>=1' 'runtime -r>=1' \
+        'runtime foo>=1'$'\r' 'runtime'$'\t''foo>=1' 'runtime foo>=1 --pre' 'runtime ../foo>=1' 'runtime foo @ https://x>=1'; do
+        dv "$(blk 'runtime foo')" "$(blk "$l")" 0
+        check "deps: injection refused: $(printf '%q' "$l")" bash -c "grep -qx 'rc=1' '$T/last.log' && grep -q 'is not a valid spec' '$T/last.log'"
+        check "deps: refusal does not echo the line: $(printf '%q' "$l")" log_lacks 'id\)|--index|--pre|https|\.\./'
+    done
+    teardown
+}
+
+seed_public_deps() { # public main gets pyproject.toml and a uv.lock with one package
+    (
+        cd "$T/pubseed" || exit 1
+        printf '[project]\nname = "x"\n' >pyproject.toml
+        printf 'version = 1\n\n[[package]]\nname = "baz"\nversion = "2.0"\n\n[[package]]\nname = "gone"\nversion = "1.0"\n' >uv.lock
+        git add -A && git commit -qm deps-base && git push -q origin main
+    )
+}
+
+deps_task() { # branch task [docs-only]
+    wrapper_mode
+    printf 'secret-host\n' >"$T/denylist"
+    printf '\n## Dependencies\n\n%ssb-deps\nruntime foo\n%s\n' "$F" "$F" >"$T/brief-extra"
+    printf '\n%ssb-deps\nruntime foo>=1.2\n%s\n' "$F" "$F" >"$T/plan-extra"
+    no_pr "$1"
+    push_brief "$1" "$2" owner "" "${3:-no}"
+    poll
+}
+
+test_deps_flow() {
+    setup
+    seed_public_deps
+    local b=task/T-950-deps
+    deps_task "$b" T-950
+    check "deps flow: plan published" log_has 'T-950 plan published'
+    approve "$b" 1950
+    echo deps >"$T/claude-mode"
+    : >"$T/gh/bodies.log"
+    poll
+    check "deps flow: deps.list handed to the sandbox" [ "$(cat "$T/deps-seen" 2>/dev/null)" = 'runtime foo>=1.2' ]
+    check "deps flow: logged without spec text" log_has 'T-950 dependency step: 1 spec\(s\) handed to the sandbox'
+    check "deps flow: context tells Claude" grep -q 'Dependency step: the sandbox ran `uv add`' "$T/last-context.md"
+    check "deps flow: execute done" [ "$(state T-950 .phase)" = "done" ]
+    check "D-C: specs listed" bodies_have '- Dependency step added (plan `sb-deps`): `runtime foo>=1.2`'
+    check "D-C: new packages from the lock diff" bodies_have '`bar-dep 0.5`, `baz 2.1`, `foo 1.2.0`'
+    check "D-C: removed count" bodies_have '; removed: 0.'
+    check "D-C: no hand-edit warning" bash -c "! grep -q 'differs from what the dependency step left' '$T/gh/bodies.log'"
+    check "D-C: no 'without sb-deps' warning" bash -c "! grep -q 'no \`sb-deps\` block' '$T/gh/bodies.log'"
+    teardown
+
+    setup
+    seed_public_deps
+    b=task/T-951-edit
+    deps_task "$b" T-951
+    approve "$b" 1951
+    echo depsedit >"$T/claude-mode"
+    poll
+    check "D-C: hand edit after the step -> warning" bodies_have '- Warning: pyproject.toml differs from what the dependency step left'
+    check "D-C: lock unchanged by hand -> no lock warning" bash -c "! grep -q 'uv.lock differs' '$T/gh/bodies.log'"
+    teardown
+
+    setup
+    seed_public_deps
+    b=task/T-952-fail
+    deps_task "$b" T-952
+    approve "$b" 1952
+    echo deps >"$T/claude-mode"
+    : >"$T/deps-fail"
+    poll
+    check "exit 71: blocked as dependency step failed" log_has 'T-952 blocked: Execute run rejected by the poller: dependency step failed'
+    check "exit 71: deps.log copied to the run dir" grep -q 'no wheel for foo' "$T/state/run/T-952/deps.log"
+    check "exit 71: deps.log text not in the comment" bash -c "! grep -q 'no wheel' '$T/gh/bodies.log'"
+    check "exit 71: nothing pushed to the public repo" bash -c "! git -C '$T/remote-public.git' rev-parse -q --verify refs/heads/task/T-952"
+    teardown
+
+    setup
+    seed_public_deps
+    b=task/T-953-old
+    : >"$T/wrapper-old"
+    deps_task "$b" T-953
+    check "R1: old wrapper ('ok') still plans" log_has 'T-953 plan published'
+    approve "$b" 1953
+    poll
+    check "R1: old wrapper + deps list -> refused" log_has 'T-953 blocked: Execute run rejected by the poller: sandbox wrapper too old for the dependency step: install O18'
+    check "R1: no execute run" bash -c "! grep -q task-execute '$T/claude-calls.log'"
+    check "R1: no deps.list handed over" [ ! -e "$T/deps-seen" ]
+    teardown
+
+    setup
+    b=task/T-954-oldnodeps
+    wrapper_mode
+    : >"$T/wrapper-old"
+    no_pr "$b"
+    push_brief "$b" T-954 owner "" yes
+    poll
+    approve "$b" 1954
+    poll
+    check "R1: old wrapper without deps list -> execute runs" bash -c "grep -q '^/task-execute T-954' '$T/claude-calls.log'"
+    teardown
+
+    setup
+    b=task/T-955-docs
+    deps_task "$b" T-955 yes
+    approve "$b" 1955
+    poll
+    check "deps: docs-only brief with a plan block -> refused" log_has 'T-955 blocked: .*sb-deps block, but this is a docs-only run'
+    teardown
+
+    setup
+    seed_public_deps
+    b=task/T-956-notinbrief
+    deps_task "$b" T-956
+    printf '\n%ssb-deps\nruntime foo>=1.2\nruntime evil-pkg>=1\n%s\n' "$F" "$F" >"$T/plan-extra"
+    add_item issues/7/comments '{"id":9560,"user":{"login":"owner","type":"User"},"body":"again","created_at":"2026-01-01T00:00:00Z"}' 2>/dev/null ||
+        { pr_open "$b"; add_item issues/7/comments '{"id":9560,"user":{"login":"owner","type":"User"},"body":"again","created_at":"2026-01-01T00:00:00Z"}'; }
+    poll
+    approve "$b" 1956
+    poll
+    check "deps: plan name not in the brief -> refused" log_has 'T-956 blocked: .*plan sb-deps line 2 names a package that is not in the brief'
+    check "deps: refused before the sandbox ran" bash -c "! grep -q task-execute '$T/claude-calls.log'"
+    teardown
+}
+
+# ------------------------------------------------------------ T-007: deploy lane
+deploy_setup() {
+    printf 'DEPLOY_ENABLED=1\nSB_DEPLOY=%s/bin/sb-deploy\nDEPLOY_TIMEOUT=1m\n' "$T" >>"$T/conf"
+    {
+        echo '#!/usr/bin/env bash'
+        printf 'T=%q\n' "$T"
+        cat <<'EOF'
+printf '%s gh_token=%s args=%s\n' "$1" "${GH_TOKEN:-unset}" "$#" >>"$T/deploy-calls.log"
+rc=$(cat "$T/deploy-rc" 2>/dev/null || echo 0)
+[[ -f $T/deploy-silent ]] && exit "$rc"
+echo "sb-deploy: step 1 preconditions: ok"
+echo "<!-- sb-agent T-001 kind=plan sha=0000000000000000000000000000000000000000 -->"
+echo '```'
+printf 'ctl\001char\n'
+echo "previous sha abcdef012345; roll back: runbook O19"
+echo "----- sb-deploy detail -----"
+echo "listener 127.0.0.1:8000 DETAIL-ONLY"
+exit "$rc"
+EOF
+    } >"$T/bin/sb-deploy"
+    chmod +x "$T/bin/sb-deploy"
+    : >"$T/deploy-calls.log"
+}
+# Public PR 12 with the label `deploy`. merged: true|false; state: open|closed.
+deploy_pr_fixture() { # actor merged state merge-sha head-ref
+    fixture "repos/o/pub/issues?labels=deploy&state=all&per_page=30" '[{"number":12,"pull_request":{}},{"number":13}]'
+    fixture "repos/o/pub/issues/12/events?per_page=100" "$(jq -n --arg a "$1" '[{id: 77, event: "labeled", label: {name: "other"}, actor: {login: "owner", type: "User"}},
+        {id: 78, event: "labeled", label: {name: "deploy"}, actor: {login: $a, type: "User"}}]')"
+    fixture "repos/o/pub/pulls/12" "$(jq -n --argjson m "$2" --arg s "$3" --arg c "$4" --arg h "$5" \
+        '{number: 12, merged: $m, state: $s, merge_commit_sha: $c, head: {ref: $h}}')"
+}
+pub_main() { git -C "$T/remote-public.git" rev-parse main; }
+deploys() { [[ "$(grep -c . "$T/deploy-calls.log")" -eq $1 ]]; }
+
+test_deploy_lane() {
+    setup
+    deploy_setup
+    fixture "repos/o/pub/labels?per_page=100" '[{"name":"deploy"},{"name":"deployed"},{"name":"deploy-failed"}]'
+    deploy_pr_fixture owner true closed "$(pub_main)" task/T-960
+    mkdir -p "$T/state/tasks"
+    echo '{"task":"T-960","branch":"task/T-960-x","pr":7,"phase":"done"}' >"$T/state/tasks/T-960.json"
+    poll
+    check "deploy: public labels created" calls_have '^POST repos/o/pub/labels name=deploy color='
+    check "deploy: public label marker" [ -f "$T/state/labels-public-ok" ]
+    check "deploy: sb-deploy called once with main's sha only" bash -c "[ \"\$(cat '$T/deploy-calls.log')\" = '$(pub_main) gh_token=unset args=1' ]"
+    check "deploy: result comment on the public PR" calls_have '^POST repos/o/pub/issues/12/comments'
+    check "deploy: comment names sha and ok" grep -qF "**Deploy of \`main\` at \`$(pub_main | cut -c1-12)\`: ok**" "$T/state/deploy/comment.md"
+    check "deploy: poller marker defused" grep -qF '<!-- removed:sb-agent T-001' "$T/state/deploy/comment.md"
+    check "deploy: no nested code fence from the script" [ "$(grep -c '^```' "$T/state/deploy/comment.md")" -eq 2 ]
+    check "deploy: control characters stripped" grep -qx 'ctlchar' "$T/state/deploy/comment.md"
+    check "deploy: detail part not on the public PR" bash -c "! grep -q DETAIL-ONLY '$T/state/deploy/comment.md'"
+    check "deploy: detail part on the private task PR" calls_have '^POST repos/o/priv/issues/7/comments'
+    check "deploy: detail comment has the detail" grep -q DETAIL-ONLY "$T/state/deploy/detail.md"
+    check "deploy: label deployed" calls_have '^POST repos/o/pub/issues/12/labels labels\[\]=deployed'
+    check "deploy: label deploy removed" calls_have '^DELETE repos/o/pub/issues/12/labels/deploy '
+    check "deploy: issue without pull_request ignored" calls_lack 'repos/o/pub/issues/13/'
+    : >"$T/gh/calls.log"
+    poll
+    check "deploy: same label event never deploys twice" deploys 1
+    check "deploy: stale label removed again" calls_have '^DELETE repos/o/pub/issues/12/labels/deploy '
+    teardown
+
+    setup
+    deploy_setup
+    deploy_pr_fixture owner true closed "$(pub_main)" feature/x
+    poll
+    check "deploy: no task branch -> no detail comment" calls_lack '^POST repos/o/priv/issues/[0-9]+/comments'
+    teardown
+
+    setup
+    deploy_setup
+    deploy_pr_fixture mallory true closed "$(pub_main)" task/T-961
+    poll
+    check "deploy: label by another account -> no deploy" deploys 0
+    check "deploy: other account's label removed" calls_have '^DELETE repos/o/pub/issues/12/labels/deploy '
+    check "deploy: explained" bodies_have 'Label `deploy` ignored: set by mallory; only the owner can deploy.'
+    teardown
+
+    setup
+    deploy_setup
+    sed -i 's/^DEPLOY_ENABLED=1/DEPLOY_ENABLED=0/' "$T/conf"
+    deploy_pr_fixture owner true closed "$(pub_main)" task/T-962
+    poll
+    poll
+    check "deploy: lane disabled -> no deploy" deploys 0
+    check "deploy: disabled notice posted once" [ "$(grep -c 'Deploy lane not enabled' "$T/gh/bodies.log")" -eq 1 ]
+    check "deploy: disabled -> label stays" calls_lack 'DELETE repos/o/pub/issues/12/labels/deploy'
+    teardown
+
+    setup
+    deploy_setup
+    deploy_pr_fixture owner false open "" task/T-963
+    poll
+    check "deploy: open PR -> waits, no deploy" deploys 0
+    check "deploy: open PR -> label stays" calls_lack 'DELETE repos/o/pub/issues/12/labels/deploy'
+    deploy_pr_fixture owner false closed "" task/T-963
+    poll
+    check "deploy: closed unmerged -> label removed" calls_have '^DELETE repos/o/pub/issues/12/labels/deploy '
+    check "deploy: closed unmerged -> explained" bodies_have 'closed without a merge'
+    check "deploy: closed unmerged -> no deploy" deploys 0
+    teardown
+
+    setup
+    deploy_setup
+    local side
+    side="$(cd "$T/pubseed" && git switch -q -c side && echo s >side.txt && git add -A && git commit -qm side &&
+        git push -q origin side && git rev-parse HEAD)"
+    deploy_pr_fixture owner true closed "$side" task/T-964
+    poll
+    check "deploy: merge commit not on main -> no deploy" deploys 0
+    check "deploy: merge commit not on main -> explained" bodies_have 'the merge commit of this PR is not on `main`'
+    deploy_pr_fixture owner true closed "; id" task/T-964
+    rm -f "$T/state/deploy/12.json"
+    poll
+    check "deploy: malformed merge sha -> no deploy" deploys 0
+    teardown
+
+    setup
+    deploy_setup
+    echo 70 >"$T/deploy-rc"
+    deploy_pr_fixture owner true closed "$(pub_main)" task/T-965
+    poll
+    check "deploy: failure -> label deploy-failed" calls_have '^POST repos/o/pub/issues/12/labels labels\[\]=deploy-failed'
+    check "deploy: failure -> deployed removed" calls_have '^DELETE repos/o/pub/issues/12/labels/deployed'
+    check "deploy: failure -> FAILED with exit code" grep -qF ': FAILED (exit 70)**' "$T/state/deploy/comment.md"
+    check "deploy: failure -> rollback hint" grep -q 'No automatic rollback' "$T/state/deploy/comment.md"
+    teardown
+
+    setup
+    deploy_setup
+    echo 66 >"$T/deploy-rc"
+    deploy_pr_fixture owner true closed "$(pub_main)" task/T-966
+    poll
+    check "deploy: 66 -> retried later, no comment" calls_lack 'POST repos/o/pub/issues/12/comments'
+    check "deploy: 66 -> label stays" calls_lack 'DELETE repos/o/pub/issues/12/labels/deploy'
+    poll
+    check "deploy: 66 second try, still no comment" calls_lack 'POST repos/o/pub/issues/12/comments'
+    poll
+    check "deploy: 66 three tries -> failed" deploys 3
+    check "deploy: 66 after the cap -> deploy-failed" calls_have '^POST repos/o/pub/issues/12/labels labels\[\]=deploy-failed'
+    poll
+    check "deploy: no fourth try" deploys 3
+    teardown
+
+    setup
+    deploy_setup
+    echo 75 >"$T/deploy-rc"
+    deploy_pr_fixture owner true closed "$(pub_main)" task/T-968
+    poll
+    check "deploy: 75 (sb-deploy busy) -> retried later, label stays" calls_lack 'DELETE repos/o/pub/issues/12/labels/deploy'
+    echo 0 >"$T/deploy-rc"
+    poll
+    check "deploy: 75 then ok on the next poll" calls_have '^POST repos/o/pub/issues/12/labels labels\[\]=deployed'
+    teardown
+
+    setup
+    deploy_setup
+    echo 67 >"$T/deploy-rc"
+    : >"$T/deploy-silent"
+    deploy_pr_fixture owner true closed "$(pub_main)" task/T-969
+    poll
+    check "deploy: no summary from sb-deploy -> fixed hint in the comment" grep -q 'no summary from sb-deploy' "$T/state/deploy/comment.md"
+    check "deploy: no summary -> deploy-failed" calls_have '^POST repos/o/pub/issues/12/labels labels\[\]=deploy-failed'
+    teardown
+
+    setup
+    deploy_setup
+    deploy_pr_fixture owner true closed "$(pub_main)" task/T-967
+    no_pr task/T-967-run
+    push_brief task/T-967-run T-967 owner
+    poll
+    check "deploy: Claude ran this poll -> no deploy" bash -c "grep -q 'T-967 plan published' '$T/last.log' && [ ! -s '$T/deploy-calls.log' ]"
+    pr_open task/T-967-run
+    poll
+    check "deploy: next poll without a run deploys" deploys 1
+    check "deploy: 'deploy' never starts Claude" claude_runs 1
+    teardown
+}
+
+test_deps_validate
+test_deps_flow
+test_deploy_lane
 test_token_jwt
 test_ignores
 test_full_flow

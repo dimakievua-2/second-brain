@@ -2,6 +2,7 @@
 # Runs inside the transient unit started by sb-claude-run, as the sandbox user. Installed root-owned
 # (0755) at /usr/local/libexec/sb-claude-inner. Reads the Claude token from the systemd credential and
 # starts exactly one fixed Claude command. The working directory is the task's public clone.
+# Exit codes: 64 usage, 66 settings, 67 credential, 71 dependency step failed; otherwise Claude's own.
 set -euo pipefail
 umask 022
 
@@ -26,6 +27,46 @@ if [[ ! ${settings} =~ ^/[A-Za-z0-9/_.-]+/$2/claude/headless/settings-$1\.json$ 
     echo "sb-claude-inner: headless settings missing or writable" >&2
     exit 66
 fi
+# Dependency step (execute only, before Claude starts): the poller wrote the plan's checked `sb-deps` lines to
+# <task dir>/deps.list (outside code/). Root never reads that file; this script, as the sandbox user, re-checks
+# every line and runs `uv add` for exactly those specs, wheels only. Exit 71 on any problem.
+DEPS_RE='^(runtime|dev) [A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?(\[[A-Za-z0-9,._-]+\])?>=[0-9]+(\.[0-9]+){0,3}$'
+deps_fail() {
+    echo "sb-claude-inner: dependency step: $1" >&2
+    exit 71
+}
+deps_uv() { # uv add arguments... -- all output to the log, never to stdout (stdout is Claude's JSON)
+    local left=$((SB_DEPS_SECS - SECONDS + deps_start))
+    ((left > 0)) || return 1
+    env -u UV_LOCKED UV_NO_BUILD=1 timeout --kill-after=10s "${left}s" uv add --no-sync "$@" >>"${deps_log}" 2>&1 </dev/null
+}
+deps_step() { # task
+    local w="${PWD%/code}" list line n=0 rc=0 rt=() dv=()
+    list="${w}/deps.list"
+    [[ -e ${list} || -L ${list} ]] || return 0
+    [[ ${PWD} == */"$1"/code && ${w##*/} == "$1" ]] || deps_fail "unexpected working directory"
+    [[ -f ${list} && ! -L ${list} ]] || deps_fail "deps.list is not a regular file"
+    [[ ${SB_DEPS_SECS:-} =~ ^[0-9]+$ ]] || deps_fail "no time limit"
+    while IFS= read -r line || [[ -n ${line} ]]; do
+        n=$((n + 1))
+        ((n <= 10)) || deps_fail "more than 10 lines"
+        [[ ${line} =~ ${DEPS_RE} ]] || deps_fail "line ${n} is not a valid spec"
+        if [[ ${line%% *} == runtime ]]; then rt+=("${line#* }"); else dv+=("${line#* }"); fi
+    done <"${list}"
+    ((n > 0)) || deps_fail "deps.list is empty"
+    [[ -d .sb-out && ! -L .sb-out ]] || deps_fail ".sb-out is not a directory"
+    deps_log=.sb-out/deps.log
+    [[ ! -L ${deps_log} ]] || deps_fail "deps.log is a symlink"
+    : >"${deps_log}"
+    deps_start=${SECONDS}
+    if ((${#rt[@]})); then deps_uv -- "${rt[@]}" || rc=1; fi
+    if ((rc == 0 && ${#dv[@]})); then deps_uv --dev -- "${dv[@]}" || rc=1; fi
+    tail -n 40 -- "${deps_log}" >&2 || true
+    ((rc == 0)) || deps_fail "uv add failed (see .sb-out/deps.log)"
+    sha256sum pyproject.toml uv.lock >"${w}/deps-after.sha256" || deps_fail "could not hash the dependency files"
+}
+if [[ $1 == execute ]]; then deps_step "$2"; fi
+
 # The token reaches only the claude process and its children (code it runs can read it: quota risk only).
 CLAUDE_CODE_OAUTH_TOKEN="$(<"${cred}")"
 export CLAUDE_CODE_OAUTH_TOKEN

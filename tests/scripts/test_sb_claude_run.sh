@@ -281,7 +281,7 @@ test_run() {
     check "run: fixed unit name" grep -qx -- '--unit=sb-claude-T-330' "$u"
     check "run: inner gets only mode and task" bash -c "tail -4 '$u' | tr '\n' ' ' | grep -qx -- '-- $T/bin/inner execute T-330 '"
     for p in 'ProtectHome=yes' 'ProtectSystem=strict' 'NoNewPrivileges=yes' 'RestrictSUIDSGID=yes' 'PrivateTmp=yes' \
-        'MemoryMax=6G' 'TasksMax=512' 'CPUQuota=250%' 'RuntimeMaxSec=3720' "BindPaths=$T/var/work/T-330 $T/var/work/T-330/code" \
+        'MemoryMax=6G' 'TasksMax=512' 'CPUQuota=250%' 'RuntimeMaxSec=4020' '--setenv=SB_DEPS_SECS=300' "BindPaths=$T/var/work/T-330 $T/var/work/T-330/code" \
         'RestrictNamespaces=yes' "--setenv=SB_SETTINGS=$T/run/sb-claude/T-330/claude/headless/settings-execute.json" \
         "LoadCredential=claude-token:$T/token" 'IPAddressAllow=127.0.0.53/32' '--setenv=UV_LOCKED=1' \
         '--setenv=SB_TIME_LIMIT=3600' "--setenv=HOME=$T/var/work/T-330/home"; do
@@ -384,8 +384,173 @@ test_inner() {
     teardown
 }
 
+# T-007: deps.list hand-over checks, run limit, check output.
+test_deps_wrapper() {
+    setup
+    local rc d="$T/var/work/T-370"
+    task_dir T-370
+    ln -s "$T/conf" "$d/deps.list"
+    rc=0
+    wrap 'TASK=T-370 MODE=execute; do_run' || rc=$?
+    check "deps: symlinked deps.list -> refused (65)" [ "$rc" -eq 65 ]
+    check "deps: symlink: nothing chowned" calls_lack '^chown'
+    check "deps: symlink: no unit started" calls_lack '^systemd-run'
+    rm "$d/deps.list"
+    mkdir "$d/deps.list"
+    rc=0
+    wrap 'TASK=T-370 MODE=execute; do_run' || rc=$?
+    check "deps: deps.list as a directory -> refused (65)" [ "$rc" -eq 65 ]
+    rmdir "$d/deps.list"
+    echo 'runtime foo>=1' >"$T/outside-deps"
+    ln "$T/outside-deps" "$d/deps.list"
+    rc=0
+    wrap 'TASK=T-370 MODE=execute; do_run' || rc=$?
+    check "deps: hard-linked deps.list -> refused (65)" [ "$rc" -eq 65 ]
+    check "deps: hard link: no unit started" calls_lack '^systemd-run'
+    rm "$d/deps.list"
+    echo 'runtime foo>=1' >"$d/deps.list"
+    rc=0
+    wrap 'TASK=T-370 MODE=execute; do_run' || rc=$?
+    check "deps: regular deps.list -> run goes ahead" [ "$rc" -eq 0 ]
+    check "deps: the wrapper never reads deps.list" bash -c "! grep -E '(<|cat |source |head |tail )[^#]*deps\\.list' '${WRAP}'"
+    check "deps: execute unit gets the deps time" grep -qxF -- '--setenv=SB_DEPS_SECS=300' "$T/unit-args"
+    task_dir T-371
+    rc=0
+    wrap 'TASK=T-371 MODE=plan; do_run' || rc=$?
+    check "deps: plan unit without the deps time (1200+120)" grep -qxF -- 'RuntimeMaxSec=1320' "$T/unit-args"
+    task_dir T-372
+    echo 'DEPS_STEP_SECS=60' >>"$T/conf"
+    rc=0
+    wrap 'TASK=T-372 MODE=execute; do_run' || rc=$?
+    check "deps: DEPS_STEP_SECS from the config (3600+60+120)" grep -qxF -- 'RuntimeMaxSec=3780' "$T/unit-args"
+    echo 'DEPS_STEP_SECS="60; id"' >>"$T/conf"
+    rc=0
+    wrap 'true' || rc=$?
+    check "deps: non-numeric DEPS_STEP_SECS refused (67)" [ "$rc" -eq 67 ]
+    check "R1: a passing self-check prints 'ok deps'" grep -qx '    echo "ok deps"' "${WRAP}"
+    check "R1: no bare 'ok' success line left" [ "$(grep -c '^ *echo ok$' "${WRAP}")" -eq 0 ]
+    teardown
+}
+
+# T-007: the dependency pre-step of sb-claude-inner (as a normal user, fake uv and claude).
+test_inner_deps() {
+    setup
+    local rc l w="$T/w/T-380" st="$T/run/sb-claude/T-380/claude/headless/settings-execute.json"
+    mkdir -p "$w/code/.sb-out" "$T/cred" "$T/ibin" "$(dirname "$st")"
+    echo '{}' >"$st"
+    echo '{}' >"${st/execute/plan}"
+    chmod 444 "$st" "${st/execute/plan}"
+    printf 'tok' >"$T/cred/claude-token"
+    printf '[project]\n' >"$w/code/pyproject.toml"
+    printf 'lock\n' >"$w/code/uv.lock"
+    {
+        echo '#!/bin/bash'
+        printf 'T=%q\n' "$T"
+        # shellcheck disable=SC2028  # the \n is for the generated script's printf
+        echo 'printf "%s|locked=%s|nobuild=%s\n" "$*" "${UV_LOCKED-unset}" "${UV_NO_BUILD-unset}" >>"$T/uv-calls"'
+        echo 'echo UV-STDOUT-LINE'
+        echo 'echo "resolved 3 packages" >&2'
+        echo '[[ -f $T/uv-fail ]] && exit 2'
+        echo 'echo "# changed" >>pyproject.toml'
+    } >"$T/ibin/uv"
+    {
+        echo '#!/bin/bash'
+        printf 'T=%q\n' "$T"
+        # shellcheck disable=SC2028  # the \n is for the generated script's printf
+        echo 'printf "claude locked=%s\n" "${UV_LOCKED-unset}" >>"$T/claude-calls"'
+        echo "echo '{\"type\":\"result\"}'"
+    } >"$T/ibin/claude"
+    chmod +x "$T/ibin/uv" "$T/ibin/claude"
+    innerx() { # dir task [mode]
+        rm -f "$T/uv-calls" "$T/claude-calls"
+        (cd "$1" && env -i PATH="$T/ibin:/usr/bin:/bin" CREDENTIALS_DIRECTORY="$T/cred" SB_TIME_LIMIT=60 \
+            SB_DEPS_SECS=30 UV_LOCKED=1 SB_SETTINGS="$(dirname "${st/T-380/$2}")/settings-${3:-execute}.json" bash "${INNER_SRC}" "${3:-execute}" "$2") \
+            >"$T/stdout" 2>"$T/stderr"
+    }
+    rc=0
+    innerx "$w/code" T-380 || rc=$?
+    check "inner deps: no deps.list -> claude runs" [ "$rc" -eq 0 -a -f "$T/claude-calls" ]
+    check "inner deps: no deps.list -> no uv" [ ! -e "$T/uv-calls" ]
+
+    printf 'runtime foo>=1.2\nruntime psycopg[binary]>=3.3\ndev pytest-mock>=3.14.0\n' >"$w/deps.list"
+    rc=0
+    innerx "$w/code" T-380 || rc=$?
+    check "inner deps: valid list -> exit 0" [ "$rc" -eq 0 ]
+    check "inner deps: runtime specs in one uv add" grep -qxF 'add --no-sync -- foo>=1.2 psycopg[binary]>=3.3|locked=unset|nobuild=1' "$T/uv-calls"
+    check "inner deps: dev specs with --dev" grep -qxF 'add --no-sync --dev -- pytest-mock>=3.14.0|locked=unset|nobuild=1' "$T/uv-calls"
+    check "inner deps: runtime before dev" bash -c "head -1 '$T/uv-calls' | grep -q -- '-- foo'"
+    check "inner deps: claude still runs with UV_LOCKED=1" grep -qx 'claude locked=1' "$T/claude-calls"
+    check "inner deps: stdout is only Claude's JSON" [ "$(cat "$T/stdout")" = '{"type":"result"}' ]
+    check "inner deps: uv output in deps.log" grep -q UV-STDOUT-LINE "$w/code/.sb-out/deps.log"
+    check "inner deps: uv output tail on stderr" grep -q 'resolved 3 packages' "$T/stderr"
+    check "inner deps: hash snapshot written outside code/" grep -q 'pyproject.toml$' "$w/deps-after.sha256"
+    check "inner deps: snapshot matches the files after uv" bash -c "cd '$w/code' && sha256sum -c --quiet '$w/deps-after.sha256'"
+
+    rc=0
+    innerx "$w/code" T-380 plan || rc=$?
+    check "inner deps: plan run ignores deps.list" [ "$rc" -eq 0 -a ! -e "$T/uv-calls" ]
+
+    for l in 'runtime foo>=1; id' 'runtime foo' 'runtime --index-url=http://x>=1' 'runtime -r>=1' \
+        'runtime $(id)>=1' 'runtime `id`>=1' 'build foo>=1' 'runtime foo>=1 bar>=2' 'runtime foo>=1'$'\r' \
+        'runtime'$'\t''foo>=1' ' runtime foo>=1' 'runtime foo==1' 'runtime foo>=1.2.3.4.5' 'runtime foo-[x]>=1' ''; do
+        printf 'dev ok>=1\n%s\n' "$l" >"$w/deps.list"
+        rc=0
+        innerx "$w/code" T-380 || rc=$?
+        check "inner deps: bad line refused (71): $(printf '%q' "$l")" [ "$rc" -eq 71 ]
+        check "inner deps: bad line: no uv, no claude" [ ! -e "$T/uv-calls" -a ! -e "$T/claude-calls" ]
+    done
+    check "inner deps: refusal names the line number, not its text" grep -q 'line 2 is not a valid spec' "$T/stderr"
+
+    : >"$w/deps.list"
+    for l in $(seq 1 11); do echo "runtime p${l}>=1" >>"$w/deps.list"; done
+    rc=0
+    innerx "$w/code" T-380 || rc=$?
+    check "inner deps: 11 lines refused (71)" [ "$rc" -eq 71 -a ! -e "$T/uv-calls" ]
+    : >"$w/deps.list"
+    rc=0
+    innerx "$w/code" T-380 || rc=$?
+    check "inner deps: empty list refused (71)" [ "$rc" -eq 71 ]
+
+    echo 'runtime foo>=1' >"$T/elsewhere-list"
+    rm "$w/deps.list"
+    ln -s "$T/elsewhere-list" "$w/deps.list"
+    rc=0
+    innerx "$w/code" T-380 || rc=$?
+    check "inner deps: symlinked deps.list refused (71)" [ "$rc" -eq 71 -a ! -e "$T/uv-calls" ]
+    rm "$w/deps.list"
+
+    echo 'runtime foo>=1' >"$w/deps.list"
+    mv "$w/code/.sb-out" "$w/code/.sb-out-real"
+    ln -s "$w/code/.sb-out-real" "$w/code/.sb-out"
+    rc=0
+    innerx "$w/code" T-380 || rc=$?
+    check "inner deps: symlinked .sb-out refused (71)" [ "$rc" -eq 71 -a ! -e "$T/uv-calls" ]
+    rm "$w/code/.sb-out"
+    mv "$w/code/.sb-out-real" "$w/code/.sb-out"
+
+    mkdir -p "$T/w/T-381/code" "$T/run/sb-claude/T-381/claude/headless"
+    echo 'runtime foo>=1' >"$T/w/T-381/deps.list"
+    echo '{}' >"$T/run/sb-claude/T-381/claude/headless/settings-execute.json"
+    chmod 444 "$T/run/sb-claude/T-381/claude/headless/settings-execute.json"
+    rc=0
+    innerx "$T/w/T-381/code" T-380 || rc=$?
+    check "inner deps: task id does not match the work dir -> 71" [ "$rc" -eq 71 -a ! -e "$T/uv-calls" ]
+
+    : >"$T/uv-fail"
+    rm -f "$w/deps-after.sha256"
+    rc=0
+    innerx "$w/code" T-380 || rc=$?
+    check "inner deps: failing uv -> 71" [ "$rc" -eq 71 ]
+    check "inner deps: failing uv -> no claude" [ ! -e "$T/claude-calls" ]
+    check "inner deps: failing uv -> no hash snapshot" [ ! -e "$w/deps-after.sha256" ]
+    rm -f "$T/uv-fail"
+    check "inner deps: exec line unchanged" grep -qF 'exec timeout --kill-after=30s "${SB_TIME_LIMIT}s" claude -p "/task-$1 $2"' "${INNER_SRC}"
+    teardown
+}
+
 test_args
 test_conf
+test_deps_wrapper
 test_symlink_task_dir
 test_prepare
 test_work_root
@@ -400,6 +565,7 @@ if [[ $EUID -eq 0 ]]; then
     printf 'skip inner cases: they need a normal user (root passes every -w test); run as a normal user\n'
 else
     test_inner
+    test_inner_deps
 fi
 
 printf '\n%d passed, %d failed%s\n' "${PASS}" "${FAIL}" "$( ((SKIP)) && echo ', inner cases skipped (root)')"

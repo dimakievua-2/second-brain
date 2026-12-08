@@ -22,6 +22,8 @@ EXECUTE_LIMIT=3600
 MEMORY_MAX="6G"
 TASKS_MAX=512
 CPU_QUOTA="250%"
+DEPS_STEP_SECS=300                  # optional: time for the dependency step (uv add) before an execute run;
+                                    # added to the unit's RuntimeMaxSec of every execute run
 
 # Extra destinations the sandbox may not reach, on top of loopback, link-local, multicast and private ranges:
 # the LAN's global IPv6 prefix and the host's own public addresses (anything listening on all interfaces).
