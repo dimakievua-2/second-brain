@@ -1267,7 +1267,7 @@ deploy_pr() { # pr
     comment_on "${PUBLIC_REPO}" "$pr" "${SB_STATE_DIR}/deploy/comment.md" >/dev/null ||
         sb_log "warn: could not post the deploy result on ${PUBLIC_REPO}#${pr}"
     # The detail part (hosts, ports, paths) goes only to the private task PR, if there is one.
-    if [[ $head =~ ^task/(T-[0-9]{3})$ && -s ${out}.detail ]]; then
+    if [[ $head =~ ^task/(T-[0-9]{3})(-[a-z0-9-]+)?$ && -s ${out}.detail ]]; then
         task="${BASH_REMATCH[1]}"
         ppr="$(jq -r '.pr // empty' "$(state_file "${task}")" 2>/dev/null || true)"
         if [[ $ppr =~ ^[0-9]+$ ]]; then

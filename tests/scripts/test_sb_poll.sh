@@ -1187,6 +1187,15 @@ test_deploy_lane() {
     check "deploy: stale label removed again" calls_have '^DELETE repos/o/pub/issues/12/labels/deploy '
     teardown
 
+    setup # F2: interactive runs push task/T-NNN-<slug>; the detail still reaches the private task PR
+    deploy_setup
+    deploy_pr_fixture owner true closed "$(pub_main)" task/T-961-some-slug
+    mkdir -p "$T/state/tasks"
+    echo '{"task":"T-961","branch":"task/T-961-some-slug","pr":8,"phase":"done"}' >"$T/state/tasks/T-961.json"
+    poll
+    check "F2: head branch with a slug -> detail on the private task PR" calls_have '^POST repos/o/priv/issues/8/comments'
+    teardown
+
     setup
     deploy_setup
     deploy_pr_fixture owner true closed "$(pub_main)" feature/x

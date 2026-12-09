@@ -78,7 +78,7 @@ setup() {
     chmod 700 "$T/data/postgres" "$T/data/simplex"
     mkdir -p "$T/deploy/second-brain/deploy"
     printf 'name: secondbrain\nservices: {}\n' >"$T/deploy/second-brain/deploy/compose.yml"
-    chmod 755 "$T/deploy" "$T/deploy/second-brain" "$T/deploy/second-brain/.git"
+    chmod 755 "$T/deploy" "$T/deploy/second-brain" "$T/deploy/second-brain/.git" "$T/data"
     : >"$T/data/.secondbrain-volume"
     printf 'POSTGRES_PASSWORD=%s\nPOSTGRES_USER=sb\nAPI_KEY="quotedsecret123"\n' "${SECRET}" >"$T/data/config/.env"
     echo "${OLDSHA}" >"$T/git-head"
@@ -441,6 +441,16 @@ t008_fixture() {
     mkdir -p "$T/data/secrets/backend"
 }
 
+test_data_root_only() { # F1
+    setup
+    local rc=0
+    chmod 0775 "$T/data"
+    run "${SHA}" || rc=$?
+    check "F1: group-writable data root -> 65, 'data root not root-only', nothing started" bash -c \
+        "[ $rc -eq 65 ] && grep -q '^step 1 preconditions: FAILED (exit 65) - data root not root-only' '$T/out' && ! grep -q 'compose.* up ' '$T/calls'"
+    teardown
+}
+
 test_t008_shape() {
     setup
     local rc
@@ -678,6 +688,7 @@ test_checkout
 test_policy
 test_data_dirs
 test_t008_shape
+test_data_root_only
 test_up_health_tests
 test_checks
 test_env_forms

@@ -209,6 +209,8 @@ s1_preconditions() {
         command -v "$t" >/dev/null 2>&1 || fail 67 "tool missing" "missing tool: $t"
     done
     mountpoint -q "${DATA_ROOT}" || fail 65 "data volume not mounted"
+    # step 4 runs install/chmod as root inside DATA_ROOT: nobody else may swap entries there
+    root_only "${DATA_ROOT}" d || fail 65 "data root not root-only"
     [[ -f ${DATA_ROOT}/${SENTINEL} && ! -L ${DATA_ROOT}/${SENTINEL} ]] || fail 65 "data volume sentinel missing"
     [[ -f ${ENV_FILE} && ! -L ${ENV_FILE} ]] || fail 65 "env file missing"
     if ! root_only "${DEPLOY_DIR}" d || ! root_only "$(dirname "${DEPLOY_DIR}")" d || ! root_only "${DEPLOY_DIR}/.git" d; then
