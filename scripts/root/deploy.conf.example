@@ -1,0 +1,36 @@
+# Config of the root deploy script sb-deploy. Install as /etc/sb-agent/deploy.conf, owner root, mode 0644.
+# Sourced by bash as root: keep it root-owned and not writable by anyone else (sb-deploy checks).
+
+# Root-owned clone of the public repo, made once by the owner (runbook). Its parent must be root-owned too.
+DEPLOY_DIR="/opt/sb-deploy/<repo-name>"
+# Fetched over HTTPS on every deploy; FETCH_HEAD of `main` must equal the sha the poller passes.
+PUBLIC_URL="https://github.com/<owner>/<public-repo>.git"
+
+# Encrypted data volume: must be mounted and hold the sentinel file; the env file lives on it.
+DATA_ROOT="<data-root>"
+SENTINEL=".secondbrain-volume"
+ENV_FILE="<data-root>/config/.env"
+OLLAMA_MODELS_DIR="<ollama-models-dir>"
+
+# Data dirs under DATA_ROOT, name:uid:gid:mode (mode 3 or 4 octal digits, e.g. 0700 or 2770 for setgid).
+# Missing ones are created with this owner and mode; an existing dir with another owner stops the deploy (never
+# chowned); an existing dir with the same owner gets the mode (non-recursive). Each is an allowed bind source,
+# as the exact path only (their contents are container-writable).
+DATA_DIRS="postgres:<uid>:<gid>:0700 simplex:<uid>:<gid>:0700"
+# Extra allowed bind sources (absolute paths, no ..), the path itself or anything below it, e.g. a directory under
+# DATA_ROOT such as <data-root>/secrets/backend. Must not be writable by containers. Symlinks in any bind source
+# are refused at deploy time.
+BIND_ALLOW=""
+
+HEALTH_URL="http://127.0.0.1:8000/health"
+HEALTH_WAIT=180      # seconds until the backend must be healthy
+TIME_LIMIT=1800      # seconds for the whole deploy
+
+# Listeners allowed on non-loopback addresses (addr:port as `ss -ltn` prints them). Any other one fails.
+LISTENERS_ALLOWED="0.0.0.0:22 [::]:22"
+# Services that must be (exactly) the members of the network `chat`.
+CHAT_MEMBERS="backend simplex"
+
+# Group of the detail logs in /var/log/sb-deploy (files root:<group> 0640). The agent user must NOT be a member:
+# the logs hold full build and test output (env values are redacted, but that is a filter, not a boundary).
+LOG_GROUP="<owner-group>"

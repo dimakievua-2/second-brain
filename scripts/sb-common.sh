@@ -32,6 +32,9 @@ sb_load_conf() {
     EXECUTE_DOCS_ONLY="${EXECUTE_DOCS_ONLY:-0}"
     MIN_FREE_GB="${MIN_FREE_GB:-5}"
     PUBLIC_DENYLIST="${PUBLIC_DENYLIST:-${XDG_CONFIG_HOME:-$HOME/.config}/sb-poller/public-denylist}"
+    SB_DEPLOY="${SB_DEPLOY:-/usr/local/sbin/sb-deploy}" # root deploy script (one sudoers rule), T-007
+    DEPLOY_TIMEOUT="${DEPLOY_TIMEOUT:-40m}"
+    DEPLOY_ENABLED="${DEPLOY_ENABLED:-0}" # 1 only after the first manual sb-deploy run worked (runbook O19)
 }
 
 sb_require_vars() {

@@ -1,0 +1,524 @@
+#!/bin/bash
+# Root deploy script of the deploy lane: deploys exactly the given sha of the public repo's `main`.
+#
+# Installed root-owned (0755) at /usr/local/sbin/sb-deploy. The agent user may call it through one sudoers rule
+# (sudo -n /usr/local/sbin/sb-deploy <sha>); the owner may run it by hand the same way. It trusts nothing from the
+# caller: one argument (40 hex chars), no environment, no paths. Everything else comes from the root-owned
+# config DEPLOY_CONF (see deploy.conf.example).
+#
+# Steps, stop at the first failure:
+#   1 preconditions  data volume mounted, sentinel and env file present, deploy checkout root-owned, tools present
+#   2 checkout       fetch `main` over HTTPS into the root-owned deploy checkout; FETCH_HEAD must equal the sha
+#   3 policy         `docker compose config` checked against an allowlist (no host access beyond fixed binds)
+#   4 data dirs      fixed list from the config; missing ones created, existing ones never chowned
+#   5 up             docker compose up -d --build (never down, rm, prune or volume commands)
+#   6 health, tests  backend healthy in time, then the DB test profile
+#   7 checks         /health, no unexpected non-loopback listener, members of the network `chat`
+#
+# Output (stdout): a public-safe summary (step results, short shas, test counts, health status), then the line
+# "----- sb-deploy detail -----" and a redacted detail part (paths, listeners, members; no build output). The full
+# step output goes to a root-only log in LOG_DIR (last LOG_KEEP kept). Env-file values never appear anywhere.
+#
+# Exit codes: 0 ok, 64 usage, 65 volume/sentinel/env file, 66 fetch failed or FETCH_HEAD != sha,
+# 67 config/self-check/not root/tool missing, 68 compose policy refused, 69 data dir problem, 70 up failed,
+# 71 backend not healthy in time, 72 tests failed, 73 health/listener/network check failed,
+# 74 overall time limit, 75 another deploy holds the lock.
+set -euo pipefail
+umask 022
+SAFE_PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH="${SAFE_PATH}"
+export LC_ALL=C
+
+DEPLOY_CONF=/etc/sb-agent/deploy.conf # fixed; tests override these after sourcing
+ROOT_UID=0
+LOCK_FILE=/run/sb-deploy.lock
+LOG_DIR=/var/log/sb-deploy
+RUN_BASE=/run
+LOG_KEEP=20
+PROJECT=secondbrain
+CHAT_NETWORK=chat
+SEP='----- sb-deploy detail -----'
+DETAIL_MAX=60
+
+PUB=()
+DET=()
+STEP=0
+STEP_NAME=""
+SHA=""
+OLD=""
+LOG=""
+TMPD=""
+RED=""
+DEADLINE=0
+FINAL_RC=0
+
+# ------------------------------------------------------------------ output
+# Lines that contain an env-file value (>= 6 chars) are replaced, wherever they would go.
+redact() {
+    if [[ -n ${RED} && -s ${RED} ]]; then
+        awk 'NR == FNR { p[$0]; next } { for (k in p) if (index($0, k)) { print "[line removed]"; next } print }' "${RED}" -
+    else
+        cat
+    fi
+}
+pub() { PUB+=("$(printf '%s' "$*" | redact)"); }
+det() {
+    local l
+    l="$(printf '%s' "$*" | redact)"
+    DET+=("$l")
+    [[ -n ${LOG} ]] && printf '%s\n' "$l" >>"${LOG}"
+    return 0
+}
+logf() { [[ -n ${LOG} ]] && printf '%s\n' "$*" | redact >>"${LOG}"; return 0; }
+
+fail() { # code public-message [detail-message]
+    pub "step ${STEP} ${STEP_NAME}: FAILED (exit $1)${2:+ - $2}"
+    [[ -n ${3:-} ]] && det "step ${STEP}: $3"
+    exit "$1"
+}
+step() { # n name
+    STEP=$1 STEP_NAME=$2
+    logf "== step $1 $2 ($(date -u +%H:%M:%S))"
+}
+step_ok() { pub "step ${STEP} ${STEP_NAME}: ok${1:+ - $1}"; }
+
+remaining() { echo $((DEADLINE - SECONDS)); }
+# A command under the overall time limit; 124 (time limit) becomes exit 74.
+run_t() {
+    local left rc=0
+    left="$(remaining)"
+    ((left > 0)) || fail 74 "time limit"
+    timeout --kill-after=30s "${left}s" "$@" 3>&- || rc=$?
+    # the deadline decides, not the exit code (a command may exit 124/137 by itself, e.g. OOM-killed)
+    [[ $rc -ne 0 && ${SECONDS} -ge ${DEADLINE} ]] && fail 74 "time limit"
+    return "$rc"
+}
+
+# Always prints to fd 3 (the original stdout, saved in main): an exit from inside a redirected step command
+# (time limit) must not send the summary into that command's output file.
+finish() {
+    local rc=$?
+    trap - EXIT
+    [[ ${FINAL_RC} -ne 0 ]] && rc=${FINAL_RC}
+    summary "$rc" >&3
+    [[ -n ${TMPD} && -d ${TMPD} ]] && rm -rf -- "${TMPD}"
+    exit "$rc"
+}
+summary() { # rc
+    local rc=$1 i n=0
+    printf 'sb-deploy %s (previous %s)\n' "${SHA:0:12}" "${OLD:0:12}"
+    for i in "${PUB[@]}"; do printf '%s\n' "$i"; done
+    if [[ $rc -eq 0 ]]; then
+        printf 'result: ok\n'
+    else
+        printf 'result: FAILED (exit %s)\n' "$rc"
+        [[ -n ${OLD} && ${OLD} != none ]] && printf 'previous sha %s; roll back: runbook O19\n' "${OLD:0:12}"
+    fi
+    printf '%s\n' "${SEP}"
+    for i in "${DET[@]}"; do
+        n=$((n + 1))
+        ((n <= DETAIL_MAX)) || break
+        printf '%s\n' "$i"
+    done
+    [[ -n ${LOG} ]] && printf 'log: %s\n' "${LOG}"
+    return 0
+}
+
+# ------------------------------------------------------------------ config
+root_only() { # path type(f|d): exists, root-owned, not group/other-writable, not a symlink
+    [[ ! -L $1 && -e $1 ]] || return 1
+    [[ $2 == f && -f $1 ]] || [[ $2 == d && -d $1 ]] || return 1
+    local st
+    st="$(stat -c '%u %a' -- "$1")"
+    [[ ${st%% *} == "${ROOT_UID}" ]] && (((8#${st##* } & 8#022) == 0))
+}
+
+abs_path_ok() { [[ $1 =~ ^/[A-Za-z0-9/_.-]+$ && ! $1 =~ (^|/)\.\.?(/|$) && $1 != */ ]]; }
+
+load_conf() {
+    root_only "${DEPLOY_CONF}" f || {
+        echo "sb-deploy: config missing, not root-owned or writable by group/others: ${DEPLOY_CONF}" >&2
+        exit 67
+    }
+    # shellcheck source=/dev/null
+    source "${DEPLOY_CONF}"
+    local v e
+    for v in DEPLOY_DIR PUBLIC_URL DATA_ROOT SENTINEL ENV_FILE OLLAMA_MODELS_DIR DATA_DIRS HEALTH_URL HEALTH_WAIT \
+        TIME_LIMIT CHAT_MEMBERS LOG_GROUP; do
+        [[ -n ${!v:-} ]] || conf_bad "value missing: $v"
+    done
+    BIND_ALLOW="${BIND_ALLOW:-}"
+    LISTENERS_ALLOWED="${LISTENERS_ALLOWED:-}"
+    for v in DEPLOY_DIR DATA_ROOT ENV_FILE OLLAMA_MODELS_DIR; do
+        abs_path_ok "${!v}" || conf_bad "$v must be a plain absolute path"
+    done
+    for e in ${BIND_ALLOW}; do abs_path_ok "$e" || conf_bad "BIND_ALLOW entries must be plain absolute paths"; done
+    [[ ${PUBLIC_URL} =~ ^https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+$ && ! ${PUBLIC_URL} =~ \.\. ]] ||
+        conf_bad "PUBLIC_URL must be an https URL"
+    [[ ${SENTINEL} =~ ^[A-Za-z0-9._-]+$ && ${SENTINEL} != . && ${SENTINEL} != .. ]] || conf_bad "SENTINEL must be a file name"
+    [[ ${HEALTH_URL} =~ ^http://127\.0\.0\.1:[0-9]{1,5}/[A-Za-z0-9/_-]*$ ]] || conf_bad "HEALTH_URL must be http://127.0.0.1:PORT/path"
+    [[ ${HEALTH_WAIT} =~ ^[0-9]+$ && ${TIME_LIMIT} =~ ^[0-9]+$ ]] || conf_bad "HEALTH_WAIT and TIME_LIMIT must be seconds"
+    [[ ${LOG_GROUP} =~ ^[a-z_][a-z0-9_-]*$ ]] || conf_bad "LOG_GROUP must be a group name"
+    for e in ${DATA_DIRS}; do
+        [[ $e =~ ^[a-z0-9_-]+:[0-9]+:[0-9]+:[0-7]{3,4}$ ]] || conf_bad "DATA_DIRS entries must be name:uid:gid:mode"
+    done
+    # shellcheck disable=SC2086  # word count of the list is intended
+    set -- ${DATA_DIRS}
+    [[ $# -gt 0 ]] || conf_bad "DATA_DIRS has no entries"
+    for e in ${CHAT_MEMBERS}; do [[ $e =~ ^[a-z0-9_-]+$ ]] || conf_bad "CHAT_MEMBERS must be service names"; done
+    for e in ${LISTENERS_ALLOWED}; do
+        [[ $e =~ ^(\[[0-9A-Fa-f:.]*\]|[0-9.]+|\*):[0-9]{1,5}$ ]] || conf_bad "LISTENERS_ALLOWED entries must be addr:port"
+    done
+}
+conf_bad() {
+    echo "sb-deploy: config: $1" >&2
+    exit 67
+}
+
+# ------------------------------------------------------------------ commands (never the caller's environment)
+# Arrays, so that `timeout` (run_t) can run them too. Set after the config is loaded.
+set_cmds() {
+    G=(env -i PATH="${SAFE_PATH}" HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+        GIT_TERMINAL_PROMPT=0 git -C "${DEPLOY_DIR}" -c core.hooksPath=/dev/null -c core.fsmonitor=false
+        -c protocol.allow=never -c protocol.https.allow=always -c submodule.recurse=false -c credential.helper=)
+    DC=(env -i PATH="${SAFE_PATH}" HOME=/root docker compose -p "${PROJECT}" -f "${DEPLOY_DIR}/deploy/compose.yml"
+        --env-file "${ENV_FILE}")
+    DK=(env -i PATH="${SAFE_PATH}" HOME=/root docker)
+}
+g() { "${G[@]}" "$@"; }
+dc() { "${DC[@]}" "$@"; }
+dk() { "${DK[@]}" "$@"; }
+
+# Output of a step command: full (redacted) to the log, last 20 lines into the log again on failure.
+step_cmd() { # command...
+    local rc=0 out="${TMPD}/step.out"
+    "$@" >"${out}" 2>&1 || rc=$?
+    redact <"${out}" >>"${LOG}"
+    if [[ $rc -ne 0 ]]; then
+        logf "-- last 20 lines of the failing command (exit ${rc}):"
+        tail -n 20 "${out}" | redact >>"${LOG}"
+    fi
+    return "$rc"
+}
+
+# ------------------------------------------------------------------ steps
+s1_preconditions() {
+    step 1 preconditions
+    local t
+    for t in git docker jq curl ss flock mountpoint timeout stat install awk; do
+        command -v "$t" >/dev/null 2>&1 || fail 67 "tool missing" "missing tool: $t"
+    done
+    mountpoint -q "${DATA_ROOT}" || fail 65 "data volume not mounted"
+    # step 4 runs install/chmod as root inside DATA_ROOT: nobody else may swap entries there
+    root_only "${DATA_ROOT}" d || fail 65 "data root not root-only"
+    [[ -f ${DATA_ROOT}/${SENTINEL} && ! -L ${DATA_ROOT}/${SENTINEL} ]] || fail 65 "data volume sentinel missing"
+    [[ -f ${ENV_FILE} && ! -L ${ENV_FILE} ]] || fail 65 "env file missing"
+    if ! root_only "${DEPLOY_DIR}" d || ! root_only "$(dirname "${DEPLOY_DIR}")" d || ! root_only "${DEPLOY_DIR}/.git" d; then
+        fail 67 "deploy checkout missing or not root-only (runbook O19)"
+    fi
+    step_ok
+}
+
+s2_checkout() {
+    step 2 checkout
+    OLD="$(g rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null || echo none)"
+    local fh
+    run_t "${G[@]}" fetch --no-tags --no-recurse-submodules -q "${PUBLIC_URL}" main >>"${LOG}" 2>&1 || fail 66 "fetch failed"
+    fh="$(g rev-parse -q --verify 'FETCH_HEAD^{commit}' 2>/dev/null || true)"
+    [[ $fh == "${SHA}" ]] || fail 66 "main is not at the given sha" "fetched main ${fh:0:12}, asked for ${SHA:0:12}"
+    g checkout -q --detach --force "${SHA}" >>"${LOG}" 2>&1 || fail 66 "checkout failed"
+    g clean -fdq >>"${LOG}" 2>&1 || fail 66 "clean failed"
+    det "deploy checkout: ${DEPLOY_DIR} ${OLD:0:12} -> ${SHA:0:12}"
+    step_ok "${OLD:0:12} -> ${SHA:0:12}"
+}
+
+# --- compose policy: allowlist over `docker compose config --format json` (JSON never printed or stored)
+read -r -d '' POLICY_JQ <<'JQ' || true
+def norm: if type == "string" then . else (.path // "") end;
+def dotdot: test("(^|/)\\.\\.(/|$)");
+def under($roots): . as $p | ($p | type) == "string" and ($p | startswith("/")) and ($p | dotdot | not)
+    and any($roots[]; . as $r | $p == $r or ($p | startswith($r + "/")));
+def keys_in($allowed): keys - $allowed;
+. as $c
+| ["name", "services", "networks", "volumes"] as $top
+| ["build", "command", "container_name", "depends_on", "entrypoint", "env_file", "environment", "expose",
+   "group_add", "healthcheck", "hostname", "image", "init", "labels", "networks", "ports", "profiles", "pull_policy",
+   "read_only", "restart", "stdin_open", "stop_grace_period", "stop_signal", "tmpfs", "tty", "user", "volumes",
+   "working_dir", "cap_drop", "mem_limit", "cpus"] as $svckeys
+| ["context", "dockerfile", "dockerfile_inline", "target", "args", "labels", "cache_from", "no_cache", "pull", "tags"] as $buildkeys
+| ["type", "source", "target", "read_only", "bind", "volume", "tmpfs", "consistency"] as $volkeys
+| ([$exact[], $ollama] | map(select(length > 0))) as $exactroots
+| ($trees | map(select(length > 0))) as $treeroots
+| [
+    (if (($c.services // {}) | length) == 0 then "no services (empty or unreadable compose config)" else empty end),
+    ($c | keys_in($top)[] | "top-level key \(.) not allowed"),
+    (($c.networks // {}) | to_entries[] | .key as $n | .value as $v
+        | (if (($v.driver // "bridge") != "bridge") then "network \($n): driver not allowed" else empty end),
+          (if ($v.external // false) != false then "network \($n): external not allowed" else empty end),
+          (if (($v.driver_opts // {}) | length) > 0 then "network \($n): driver_opts not allowed" else empty end),
+          (if ((($v.ipam // {}).driver // "default") != "default") then "network \($n): ipam driver not allowed" else empty end),
+          ($v | keys_in(["name", "driver", "internal", "labels", "ipam", "attachable", "enable_ipv6", "external", "driver_opts"])[]
+            | "network \($n): key \(.) not allowed")),
+    (($c.volumes // {}) | to_entries[] | .key as $n | .value as $v
+        | (if (($v.driver // "local") != "local") or ((($v.driver_opts // {}) | length) > 0) or (($v.external // false) != false)
+          then "volume \($n): only plain local volumes" else empty end,
+          ($v | keys_in(["name", "driver", "labels"])[] | "volume \($n): key \(.) not allowed"),
+          (if ($v.name // ($project + "_" + $n)) != ($project + "_" + $n) then "volume \($n): name must be the project's own" else empty end))),
+    (($c.services // {}) | to_entries[] | .key as $s | .value as $v
+        | ($v | keys_in($svckeys)[] | "service \($s): key \(.) not allowed"),
+          (($v.env_file // [])[] | norm | if . != $envfile then "service \($s): env_file other than the configured env file" else empty end),
+          (if $v.build then
+              ($v.build | if type == "object" then
+                  (keys_in($buildkeys)[] | "service \($s): build key \(.) not allowed"),
+                  (if ((.context // "") | under([$deploy]) | not) then "service \($s): build context outside the deploy checkout" else empty end),
+                  (if .dockerfile and ((.dockerfile | startswith("/")) or (.dockerfile | dotdot)) then "service \($s): dockerfile must be a plain relative path" else empty end),
+                  ((.cache_from // [])[] | if (tostring | test("type=|src=|dest=")) and ((tostring | startswith("type=registry,")) | not)
+                      then "service \($s): build cache_from other than a registry/image ref" else empty end)
+                else "service \($s): build must be an object" end)
+           else empty end),
+          (($v.group_add // [])[] | if (tostring | test("^[0-9]+$") | not) then "service \($s): group_add must be numeric gids" else empty end),
+          (($v.tmpfs // []) | if type == "string" then [.] else . end | .[] |
+              if (type == "string" and test("^/[A-Za-z0-9/_.-]+(:(uid|gid|mode|size)=[0-9A-Za-z]+(,(uid|gid|mode|size)=[0-9A-Za-z]+)*)?$") and (dotdot | not))
+              then empty else "service \($s): tmpfs entry not allowed (path[:uid=,gid=,mode=,size=] only)" end),
+          (($v.ports // [])[] |
+              if (type != "object") then "service \($s): unparsed port"
+              elif ((.host_ip // "") != "127.0.0.1") then "service \($s): port not bound to 127.0.0.1"
+              elif (((.published // "") | tostring | test("^[0-9]+$")) | not) then "service \($s): port range or empty published port"
+              else empty end),
+          (($v.volumes // [])[] |
+              if (type != "object") then "service \($s): unparsed volume"
+              else
+                  (keys_in($volkeys)[] | "service \($s): volume key \(.) not allowed"),
+                  (if ((.type // "") | IN("bind", "volume", "tmpfs") | not) then "service \($s): volume type not allowed" else empty end),
+                  (if (((.source // "") + " " + (.target // "")) | test("docker\\.sock|containerd")) or ((.source // "") | test("^/(var/)?run(/|$)"))
+                   then "service \($s): runtime socket or host /run mount not allowed" else empty end),
+                  (if .type != "bind" then empty
+                   elif ((.source // "") | IN($exactroots[])) then empty
+                   elif ((.source // "") | under($treeroots)) then empty
+                   elif ((.source // "") | under([$deploy + "/tests"])) then
+                       (if .read_only == true then empty else "service \($s): bind of the checkout's tests/ must be read_only" end)
+                   else "service \($s): bind source outside the allowed paths" end),
+                  (if .type == "bind" and (((.bind // {}) | keys_in(["create_host_path"]) | length) > 0) then "service \($s): bind options not allowed" else empty end)
+              end))
+  ]
+| .[]
+JQ
+
+# Bind sources: data dirs and the Ollama models dir only as exact paths (their contents are container-writable,
+# so no children); BIND_ALLOW entries as the path or its children; the checkout's tests/ (or children) read-only.
+policy_violations() { # compose-json on stdin -> one violation per line
+    local exact=() trees=() e
+    for e in ${DATA_DIRS}; do exact+=("${DATA_ROOT}/${e%%:*}"); done
+    for e in ${BIND_ALLOW}; do trees+=("$e"); done
+    jq -r --arg deploy "${DEPLOY_DIR}" --arg envfile "${ENV_FILE}" --arg ollama "${OLLAMA_MODELS_DIR}" \
+        --arg project "${PROJECT}" \
+        --argjson exact "$(printf '%s\n' "${exact[@]}" | jq -R . | jq -s 'map(select(length > 0))')" \
+        --argjson trees "$( ((${#trees[@]})) && printf '%s\n' "${trees[@]}" | jq -R . | jq -s 'map(select(length > 0))' || echo '[]')" \
+        "${POLICY_JQ}"
+}
+
+s3_policy() {
+    step 3 policy
+    local v n e
+    # The checkout must hold no symlinks (a merged `tests -> /` or a symlinked compose file would let paths that
+    # pass the string checks point elsewhere), and the compose file no include/extends (compose reads those
+    # files, and include env_files, on the host as root; the JSON shows no trace of them).
+    if [[ -n "$(g ls-tree -r HEAD 2>/dev/null | awk '$1 == "120000"' | head -n 1)" ]]; then
+        fail 68 "the checkout contains a symlink"
+    fi
+    [[ -f ${DEPLOY_DIR}/deploy/compose.yml && ! -L ${DEPLOY_DIR}/deploy/compose.yml ]] || fail 68 "compose file missing"
+    if grep -Eq '^include:|^[[:space:]]*extends:' "${DEPLOY_DIR}/deploy/compose.yml"; then
+        fail 68 "include/extends in the compose file are not allowed"
+    fi
+    # stderr dropped: a failing interpolation must not print file contents
+    v="$(dc --profile '*' config --format json --no-env-resolution 2>/dev/null | policy_violations 2>/dev/null)" ||
+        fail 68 "compose config failed"
+    n="$(grep -c . <<<"$v" || true)"
+    if [[ $n -gt 0 ]]; then
+        while IFS= read -r e; do pub "  policy: $e"; done < <(head -n 20 <<<"$v")
+        fail 68 "${n} policy violation(s)"
+    fi
+    # Bind sources passed the string check; no component of them may be a symlink (e.g. a merged tests/ -> /,
+    # or a swapped dir under DATA_ROOT). Missing paths are resolved as far as they exist.
+    local src
+    while IFS= read -r src; do
+        [[ -n ${src} ]] || continue
+        if [[ "$(realpath -m -- "${src}")" != "${src}" ]]; then
+            fail 68 "a bind source path contains a symlink" "bind source ${src} resolves elsewhere"
+        fi
+    done < <(dc --profile '*' config --format json --no-env-resolution 2>/dev/null |
+        jq -r '[.services[]?.volumes[]? | select(type == "object" and .type == "bind") | .source] | unique | .[]' 2>/dev/null)
+    step_ok
+}
+
+s4_data_dirs() {
+    step 4 data-dirs
+    local e name uid gid mode p st
+    [[ -d ${DATA_ROOT} && ! -L ${DATA_ROOT} ]] || fail 69 "data root is not a directory"
+    for e in ${DATA_DIRS}; do
+        IFS=: read -r name uid gid mode <<<"$e"
+        p="${DATA_ROOT}/${name}"
+        if [[ -L $p ]]; then fail 69 "data dir ${name} is a symlink"; fi
+        if [[ -e $p && ! -d $p ]]; then fail 69 "data dir ${name} is not a directory"; fi
+        if [[ ! -e $p ]]; then
+            install -d -o "$uid" -g "$gid" -m "$mode" -- "$p" || fail 69 "could not create data dir ${name}"
+            det "data dir ${p}: created ${uid}:${gid} ${mode}"
+            continue
+        fi
+        st="$(stat -c '%u %g %a' -- "$p")"
+        if [[ ${st% *} != "${uid} ${gid}" ]]; then
+            fail 69 "data dir ${name} has another owner than the config" "data dir ${p}: owner ${st% *}, config ${uid} ${gid} (not changed)"
+        fi
+        if [[ $((8#${st##* })) -ne $((8#${mode})) ]]; then
+            chmod "${mode}" -- "$p" || fail 69 "could not set the mode of data dir ${name}"
+            det "data dir ${p}: mode ${st##* } -> ${mode}"
+        fi
+    done
+    step_ok
+}
+
+s5_up() {
+    step 5 up
+    step_cmd run_t "${DC[@]}" up -d --build || fail 70 "compose up failed (see the log)"
+    step_ok
+}
+
+s6_health_tests() {
+    step 6 health-tests
+    local cid st="" counts rc=0 end=$((SECONDS + HEALTH_WAIT))
+    while ((SECONDS < end)); do
+        ((SECONDS < DEADLINE)) || fail 74 "time limit"
+        cid="$(dc ps -q backend 2>/dev/null | head -n 1 || true)"
+        if [[ -n $cid ]]; then
+            st="$(dk inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null || true)"
+            [[ $st == healthy ]] && break
+        fi
+        sleep 5
+    done
+    [[ $st == healthy ]] || fail 71 "backend not healthy in ${HEALTH_WAIT}s"
+    step_cmd run_t "${DC[@]}" --profile test run --build --rm backend-test || rc=$?
+    counts="$(grep -Eo '[0-9]+ (passed|failed|skipped|errors?|xfailed|xpassed|deselected)' "${TMPD}/step.out" | tr '\n' ' ' || true)"
+    pub "  tests: ${counts:-no counts found}"
+    [[ $rc -eq 0 ]] || fail 72 "tests failed"
+    step_ok
+}
+
+is_loopback() { [[ $1 =~ ^127\. || $1 == "[::1]" || $1 == "::1" || $1 =~ ^\[::ffff:127\. ]]; }
+
+s7_checks() {
+    step 7 checks
+    local body status l addr bad=() lo=() m members want
+    body="$(curl -fsS --max-time 5 "${HEALTH_URL}" 2>/dev/null)" || fail 73 "/health not reachable"
+    status="$(jq -r '.status // "?"' <<<"${body}" 2>/dev/null | tr -cd 'A-Za-z0-9_-' | head -c 40 || true)"
+    pub "  health: status=${status:-?}"
+    det "health body: ${body:0:300}"
+    while read -r l; do
+        [[ -n $l ]] || continue
+        addr="${l%:*}"
+        addr="${addr%%%*}"
+        if is_loopback "${addr}"; then
+            lo+=("$l")
+        elif [[ " ${LISTENERS_ALLOWED} " != *" ${addr}:${l##*:} "* ]]; then
+            bad+=("$l")
+        fi
+    done < <(ss -Hltn 2>/dev/null | awk '{ print $4 }' | sort -u)
+    det "loopback listeners: ${lo[*]:-none}"
+    if [[ -f ${LOG_DIR}/loopback.last ]]; then
+        for l in "${lo[@]}"; do
+            grep -qxF -- "$l" "${LOG_DIR}/loopback.last" || det "warning: new loopback listener ${l}"
+        done
+    fi
+    printf '%s\n' "${lo[@]}" >"${LOG_DIR}/loopback.last"
+    if [[ ${#bad[@]} -gt 0 ]]; then
+        det "unexpected listeners: ${bad[*]}"
+        fail 73 "${#bad[@]} unexpected listener(s) on a non-loopback address"
+    fi
+    members="$(dk network inspect "${CHAT_NETWORK}" --format '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null)" ||
+        fail 73 "network ${CHAT_NETWORK} missing"
+    members="$(for m in ${members}; do m="${m#"${PROJECT}"-}"; printf '%s\n' "${m%-[0-9]*}"; done | sort -u | tr '\n' ' ')"
+    # shellcheck disable=SC2086  # word splitting of the member list is intended
+    want="$(printf '%s\n' ${CHAT_MEMBERS} | sort -u | tr '\n' ' ')"
+    det "network ${CHAT_NETWORK}: ${members}"
+    [[ ${members} == "${want}" ]] || fail 73 "network ${CHAT_NETWORK} members differ from the config"
+    step_ok "health, listeners, network ${CHAT_NETWORK}"
+}
+
+# ------------------------------------------------------------------ setup
+# Every env-file value of 6+ characters, as compose reads it (whitespace trimmed, quotes removed, an unquoted
+# " #comment" cut), plus the raw text after "=" when it differs. Each is a fixed string for redact().
+env_values() { # file
+    awk '{
+        sub(/^[ \t]+/, ""); if ($0 == "" || substr($0, 1, 1) == "#") next
+        sub(/^export[ \t]+/, "")
+        if ($0 !~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*=/) next
+        raw = $0; sub(/^[^=]*=/, "", raw)
+        v = raw; sub(/^[ \t]+/, "", v); sub(/[ \t\r]+$/, "", raw)
+        q = substr(v, 1, 1)
+        if (q == "\"" || q == "\047") {
+            v = substr(v, 2); i = index(v, q); if (i > 0) v = substr(v, 1, i - 1)
+        } else {
+            i = index(v, " #"); if (i > 0) v = substr(v, 1, i - 1)
+            j = index(v, "\t#"); if (j > 0) v = substr(v, 1, j - 1)
+            sub(/[ \t\r]+$/, "", v)
+        }
+        if (length(v) >= 6) print v
+        if (raw != v && length(raw) >= 6) print raw
+    }' "$1" 2>/dev/null
+}
+
+setup_run() {
+    TMPD="$(mktemp -d "${RUN_BASE}/sb-deploy.XXXXXX")"
+    chmod 0700 "${TMPD}"
+    RED="${TMPD}/redact"
+    env_values "${ENV_FILE}" >"${RED}" || true
+    chmod 0600 "${RED}"
+    install -d -o root -g root -m 0750 "${LOG_DIR}"
+    LOG="${LOG_DIR}/${SHA:0:12}-$(date -u +%Y%m%dT%H%M%SZ).log"
+    install -o root -g "${LOG_GROUP}" -m 0640 /dev/null "${LOG}"
+    rotate_logs
+}
+
+rotate_logs() {
+    local old=() f
+    mapfile -t old < <(find "${LOG_DIR}" -maxdepth 1 -type f -name '*.log' -printf '%T@ %p\n' | sort -rn |
+        tail -n +$((LOG_KEEP + 1)) | cut -d' ' -f2-)
+    for f in "${old[@]}"; do
+        [[ $f == "${LOG_DIR}"/*.log && $f != "${LOG}" ]] && rm -f -- "$f"
+    done
+    return 0
+}
+
+main() {
+    [[ $# -eq 1 && $1 =~ ^[0-9a-f]{40}$ ]] || {
+        echo "usage: sb-deploy <40-hex sha of public main>" >&2
+        exit 64
+    }
+    SHA=$1
+    [[ $EUID -eq ${ROOT_UID} ]] || {
+        echo "sb-deploy: must run as root" >&2
+        exit 67
+    }
+    load_conf
+    set_cmds
+    exec 8>"${LOCK_FILE}"
+    flock -n 8 || {
+        echo "sb-deploy: another deploy holds the lock" >&2
+        exit 75
+    }
+    DEADLINE=$((SECONDS + TIME_LIMIT))
+    exec 3>&1
+    trap finish EXIT
+    trap 'FINAL_RC=74; exit 74' TERM INT HUP
+    s1_preconditions
+    setup_run
+    s2_checkout
+    s3_policy
+    s4_data_dirs
+    s5_up
+    s6_health_tests
+    s7_checks
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

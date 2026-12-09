@@ -4,7 +4,8 @@
 # Installed root-owned (0755) at /usr/local/sbin/sb-claude-run. The agent user may call it through exactly
 # one sudoers rule. It trusts nothing from the caller: no environment, no paths, no extra arguments.
 #
-#   sb-claude-run check              self-check of users, files, sysctl; prints "ok"
+#   sb-claude-run check              self-check of users, files, sysctl; prints "ok deps" (the "deps" word tells
+#                                    the poller that this wrapper/inner pair runs the dependency step)
 #   sb-claude-run prepare T-NNN      create (or take back) the task dir <work root>/T-NNN for the agent user
 #   sb-claude-run reset   T-NNN      stop a left-over run and give the task dir back to the agent user
 #   sb-claude-run plan    T-NNN      run "/task-plan T-NNN" as the sandbox user
@@ -12,7 +13,10 @@
 #
 # Every path and limit comes from the root-owned config WRAPPER_CONF (see wrapper.conf.example).
 # Exit codes: 0/1/124… = Claude's own result, 64 usage, 65 task dir check, 66 steering copy,
-# 67 config/self-check/work root, 69 a sandbox process is left, 70 set-uid/set-gid file found, 75 busy.
+# 67 config/self-check/work root, 69 a sandbox process is left, 70 set-uid/set-gid file found,
+# 71 dependency step failed (from sb-claude-inner), 75 busy.
+# Dependency step: the poller may put deps.list into the task dir (outside code/). Root only checks that it is a
+# regular file (no symlink, one link) and never reads it; sb-claude-inner uses it as the sandbox user.
 set -euo pipefail
 umask 022
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -56,7 +60,9 @@ load_conf() {
         TOKEN_FILE INNER PLAN_LIMIT EXECUTE_LIMIT MEMORY_MAX TASKS_MAX CPU_QUOTA; do
         [[ -n ${!v:-} ]] || fail 67 "config value missing: $v"
     done
-    [[ ${PLAN_LIMIT} =~ ^[0-9]+$ && ${EXECUTE_LIMIT} =~ ^[0-9]+$ ]] || fail 67 "limits must be seconds"
+    DEPS_STEP_SECS="${DEPS_STEP_SECS:-300}"
+    [[ ${PLAN_LIMIT} =~ ^[0-9]+$ && ${EXECUTE_LIMIT} =~ ^[0-9]+$ && ${DEPS_STEP_SECS} =~ ^[0-9]+$ ]] ||
+        fail 67 "limits must be seconds"
     [[ ${AGENT_USER} != "${CLAUDE_USER}" ]] || fail 67 "agent and sandbox user must differ"
     [[ "$(realpath -e "${WORK_ROOT}" 2>/dev/null)" == "${WORK_ROOT}" ]] || fail 67 "work root is not a canonical path"
     BIN_DIR="$(dirname "${CLAUDE_BIN}")"
@@ -104,6 +110,10 @@ check_task_dir() { # owners (space separated)
         log "code/CLAUDE.md is not a regular file"
         return 65
     }
+    if [[ -e $d/deps.list || -L $d/deps.list ]] && [[ ! -f $d/deps.list || -L $d/deps.list ]]; then
+        log "deps.list is not a regular file"
+        return 65
+    fi
 }
 
 # The work root and its parent are root-owned and not writable by group/others (R1). Checked for every
@@ -182,7 +192,7 @@ self_check() {
         printf 'not ok: %s\n' "${errs[@]}"
         return 67
     fi
-    echo ok
+    echo "ok deps"
 }
 
 # ------------------------------------------------------------------ steering copy (R2)
@@ -223,14 +233,18 @@ steer_copy() {
 # ------------------------------------------------------------------ the unit
 unit_args() { # -> UNIT_ARGS array
     local d="${WORK_ROOT}/${TASK}" s="${RUN_ROOT}/${TASK}" limit
+    local deps=0
     limit="${PLAN_LIMIT}"
-    [[ ${MODE} == execute ]] && limit="${EXECUTE_LIMIT}"
+    if [[ ${MODE} == execute ]]; then
+        limit="${EXECUTE_LIMIT}"
+        deps="${DEPS_STEP_SECS}" # the inner's dependency step runs before Claude in the same unit
+    fi
     UNIT_ARGS=(
         --quiet --wait --pipe --collect
         "--unit=sb-claude-${TASK}"
         "--uid=${CLAUDE_USER}" "--gid=${CLAUDE_USER}"
         -p "WorkingDirectory=${d}/code"
-        -p "RuntimeMaxSec=$((limit + 120))" -p TimeoutStopSec=30
+        -p "RuntimeMaxSec=$((limit + deps + 120))" -p TimeoutStopSec=30
         -p "MemoryMax=${MEMORY_MAX}" -p MemorySwapMax=0 -p "TasksMax=${TASKS_MAX}" -p "CPUQuota=${CPU_QUOTA}"
         -p LimitFSIZE=1G -p UMask=0022
         -p NoNewPrivileges=yes -p RestrictSUIDSGID=yes -p "CapabilityBoundingSet="
@@ -258,6 +272,7 @@ unit_args() { # -> UNIT_ARGS array
         --setenv="UV_PROJECT_ENVIRONMENT=${d}/home/venv"
         --setenv=DISABLE_AUTOUPDATER=1
         --setenv="SB_TIME_LIMIT=${limit}"
+        --setenv="SB_DEPS_SECS=${DEPS_STEP_SECS}"
         --setenv="SB_SETTINGS=${s}/claude/headless/settings-${MODE}.json"
         --
         "${INNER}" "${MODE}" "${TASK}"

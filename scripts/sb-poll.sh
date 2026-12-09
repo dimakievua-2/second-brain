@@ -17,6 +17,9 @@
 #   then sent through the GitHub API (so GitHub signs it) to the task branch only; the remote tree and
 #   parent must match the checked ones before the branch moves.
 # - Skills, headless settings and these scripts come from `main` checkouts only.
+# - Deploy lane (T-007): label `deploy` by the owner on a merged public PR -> one fixed root script deploys the
+#   current public `main` (sb-deploy, one sudoers rule). It never starts Claude; Claude runs and deploys never
+#   share a poll. The agent picks nothing: no branch, no older sha, no paths.
 #
 # Config: sb-poll.conf.example. State: $SB_STATE_DIR/tasks/T-NNN.json (a cache; GitHub is the source of
 # truth, see reconcile()). Logs never contain brief, plan, comment or report text.
@@ -44,6 +47,11 @@ REQUIRED_DENIES_EXECUTE=('Bash(git *)' 'Bash(sudo *)' 'Bash(curl *)' 'Bash(wget 
     'Bash(sh *)' 'Bash(docker *)' 'Bash(ssh *)' 'Read(//proc/**)' 'Read(~/.config/sb-poller/**)'
     'Edit(.claude/**)' 'Edit(CLAUDE.md)' 'Edit(private/claude/**)')
 DEP_FILES_RE='(^|/)(pyproject\.toml|uv\.lock)$'
+# One `sb-deps` line (T-007, D-A). The brief may leave out the version, the plan must give it. The same regex
+# is checked again by sb-claude-inner before `uv add` runs.
+DEPS_PLAN_RE='^(runtime|dev) [A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?(\[[A-Za-z0-9,._-]+\])?>=[0-9]+(\.[0-9]+){0,3}$'
+DEPS_BRIEF_RE='^(runtime|dev) [A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?(\[[A-Za-z0-9,._-]+\])?(>=[0-9]+(\.[0-9]+){0,3})?$'
+DEPS_MAX=10
 COMMENT_MAX=3500
 MP="${SB_MIRROR}/private.git"
 MPUB="${SB_MIRROR}/public.git"
@@ -61,11 +69,14 @@ api_list() { GH_TOKEN="${TOKEN}" gh api --paginate "$1" --jq '.[]' | jq -s '.'; 
 api_quiet() { api "$@" >/dev/null 2>&1; }
 gitr() { GH_TOKEN="${TOKEN}" sb_git "$@"; } # remote operations, poller-owned repos only
 gitm() { sb_git "$@"; }                     # local operations, no token
-comment() { # pr file -> "id<TAB>created_at"
-    api -X POST "repos/${R}/issues/$1/comments" -F "body=@$2" --jq '[.id, .created_at] | @tsv'
+comment_on() { # repo pr file -> "id<TAB>created_at"
+    api -X POST "repos/$1/issues/$2/comments" -F "body=@$3" --jq '[.id, .created_at] | @tsv'
 }
-label_add() { api_quiet -X POST "repos/${R}/issues/$1/labels" -f "labels[]=$2"; }
-label_del() { api_quiet -X DELETE "repos/${R}/issues/$1/labels/$2" || true; }
+label_add_on() { api_quiet -X POST "repos/$1/issues/$2/labels" -f "labels[]=$3"; }
+label_del_on() { api_quiet -X DELETE "repos/$1/issues/$2/labels/$3" || true; }
+comment() { comment_on "${R}" "$@"; }
+label_add() { label_add_on "${R}" "$@"; }
+label_del() { label_del_on "${R}" "$@"; }
 
 # ---------------------------------------------------------------- state (JSON in $ST)
 state_file() { printf '%s/tasks/%s.json' "${SB_STATE_DIR}" "$1"; }
@@ -141,6 +152,26 @@ ensure_labels() {
     touch "${SB_STATE_DIR}/labels-ok"
 }
 
+# Deploy-lane labels on the public repo (own marker). A missing App permission is logged, not fatal.
+ensure_public_labels() {
+    [[ -f ${SB_STATE_DIR}/labels-public-ok ]] && return 0
+    # without the App permission: try (and warn) at most once a day
+    [[ -n "$(find "${SB_STATE_DIR}/labels-public-tried" -mmin -1440 2>/dev/null)" ]] && return 0
+    touch "${SB_STATE_DIR}/labels-public-tried"
+    local spec have
+    for spec in deploy:1d76db deployed:0e8a16 deploy-failed:b60205; do
+        api_quiet -X POST "repos/${PUBLIC_REPO}/labels" -f "name=${spec%%:*}" -f "color=${spec#*:}" || true
+    done
+    have="$(api_list "repos/${PUBLIC_REPO}/labels?per_page=100" 2>/dev/null | jq -r '[.[].name] | join(" ")')" || have=""
+    for spec in deploy deployed deploy-failed; do
+        has_label "$have" "$spec" || {
+            sb_log "warn: label ${spec} missing in ${PUBLIC_REPO} (App permission?)"
+            return 0
+        }
+    done
+    touch "${SB_STATE_DIR}/labels-public-ok"
+}
+
 brief_path() { # task sha -> path of the brief at sha (one per line if several)
     gitm -C "${MP}" ls-tree --name-only "$2" docs/tasks/ |
         grep -E "^docs/tasks/$1-[a-z0-9-]+\.md$" | grep -Ev -- '-(plan|report|review)\.md$' || true
@@ -191,6 +222,169 @@ block() { # task pr reason
     fi
     sset '.phase = "blocked"'
     sb_log "$1 blocked: $(tr -c 'A-Za-z0-9 ._:/`,()-' '?' <<<"${why:0:300}")"
+}
+
+# ---------------------------------------------------------------- dependency step (T-007)
+# Lines of the one ```sb-deps block in the text on stdin (fence lines exact, not indented).
+# Exit 0 found, 1 none, 2 not closed, 3 more than one block.
+deps_block() {
+    awk 'inb && $0 == "```" { inb = 0; next }
+         inb { print; next }
+         $0 == "```sb-deps" { n++; inb = 1 }
+         END { if (inb) exit 2; if (n > 1) exit 3; if (n == 0) exit 1 }'
+}
+
+deps_name() { # spec line -> PEP 503 normalised name (group, extras and version removed)
+    local n=${1#* }
+    n=${n%%>=*}
+    n=${n%%[*}
+    n=${n,,}
+    printf '%s' "$n" | sed -E 's/[-_.]+/-/g'
+}
+
+# Check the brief's and the plan's `sb-deps` blocks (texts from the poller's mirror, never from a checkout).
+# Sets DEPS_LINES (checked plan lines, newline-separated; empty = no dependency step) or POLICY.
+# Messages cite line numbers and rules, never the line text.
+deps_validate() { # brief-text plan-text docs-only(0|1)
+    local brc=0 prc=0 blines plines line name n=0 cnt=0 what
+    local -A bgroup=() seen=()
+    DEPS_LINES=""
+    plines="$(deps_block <<<"$2")" || prc=$?
+    blines="$(deps_block <<<"$1")" || brc=$?
+    for what in "brief ${brc}" "plan ${prc}"; do
+        case ${what#* } in
+        2)
+            POLICY="the ${what% *}'s sb-deps block is not closed"
+            return 1
+            ;;
+        3)
+            POLICY="the ${what% *} has more than one sb-deps block"
+            return 1
+            ;;
+        esac
+    done
+    [[ ${prc} -eq 1 ]] && return 0 # no block in the plan: no dependency step
+    if [[ $3 == 1 ]]; then
+        POLICY="the plan has an sb-deps block, but this is a docs-only run"
+        return 1
+    fi
+    if [[ ${brc} -eq 1 ]]; then
+        POLICY="the plan has an sb-deps block, but the brief has none"
+        return 1
+    fi
+    while IFS= read -r line; do
+        n=$((n + 1))
+        [[ -z ${line} ]] && continue
+        if [[ ! ${line} =~ ${DEPS_BRIEF_RE} ]]; then
+            POLICY="brief sb-deps line ${n} is not a valid spec"
+            return 1
+        fi
+        name="$(deps_name "${line}")"
+        if [[ -n ${bgroup[${name}]:-} ]]; then
+            POLICY="brief sb-deps line ${n} names a package twice"
+            return 1
+        fi
+        bgroup[${name}]=${line%% *}
+        cnt=$((cnt + 1))
+    done <<<"${blines}"
+    if [[ ${cnt} -gt ${DEPS_MAX} ]]; then
+        POLICY="the brief's sb-deps block has more than ${DEPS_MAX} lines"
+        return 1
+    fi
+    n=0 cnt=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        [[ -z ${line} ]] && continue
+        if [[ ! ${line} =~ ${DEPS_PLAN_RE} ]]; then
+            if [[ ${line} =~ ${DEPS_BRIEF_RE} ]]; then
+                POLICY="plan sb-deps line ${n} has no version (>=X.Y required in the plan)"
+            else
+                POLICY="plan sb-deps line ${n} is not a valid spec"
+            fi
+            return 1
+        fi
+        name="$(deps_name "${line}")"
+        if [[ -n ${seen[${name}]:-} ]]; then
+            POLICY="plan sb-deps line ${n} names a package twice"
+            return 1
+        fi
+        seen[${name}]=1
+        if [[ -z ${bgroup[${name}]:-} ]]; then
+            POLICY="plan sb-deps line ${n} names a package that is not in the brief's sb-deps block"
+            return 1
+        fi
+        if [[ ${bgroup[${name}]} != "${line%% *}" ]]; then
+            POLICY="plan sb-deps line ${n} has another group (runtime/dev) than the brief"
+            return 1
+        fi
+        cnt=$((cnt + 1))
+        DEPS_LINES+="${line}"$'\n'
+    done <<<"${plines}"
+    if [[ ${cnt} -gt ${DEPS_MAX} ]]; then
+        POLICY="the plan's sb-deps block has more than ${DEPS_MAX} lines"
+        return 1
+    fi
+    if [[ ${cnt} -eq 0 ]]; then
+        POLICY="the plan's sb-deps block is empty"
+        return 1
+    fi
+}
+
+deps_check() { # task head -> 0 ok (DEPS_LINES set), 1 refused (POLICY)
+    local ptxt
+    ptxt="$(gitm -C "${MP}" show "$2:docs/tasks/$1-plan.md" 2>/dev/null)" || ptxt=""
+    deps_validate "$(brief_text "$1" "$2")" "${ptxt}" "${DOCS_ONLY}" || return 1
+    if [[ -n ${DEPS_LINES} && ${RUNNER_DEPS:-0} != 1 ]]; then
+        POLICY="sandbox wrapper too old for the dependency step: install O18"
+        return 1
+    fi
+}
+
+# `name version` of every package in a uv.lock (stdin), sorted.
+lock_pkgs() {
+    awk '/^\[\[package\]\]$/ { n = ""; next }
+         /^name = "/ { n = $3; gsub(/"/, "", n); next }
+         /^version = "/ { v = $3; gsub(/"/, "", v); if (n != "") print n " " v; n = "" }' |
+        tr -c 'A-Za-z0-9 ._+!\n-' '?' | sort -u
+}
+
+# Owner view of a dependency change (D-C): the specs the step added, the packages new or changed in uv.lock,
+# and warnings when the files changed without a plan block or after the step. Appends to NOTES.
+deps_notes() { # public-base new-public-commit changed-paths
+    local specs old new added removed na
+    if [[ -n ${DEPS_LINES} ]]; then
+        specs="$(sed '/^$/d; s/.*/`&`/' <<<"${DEPS_LINES}" | paste -sd, - | sed 's/,/, /g')"
+        NOTES+="- Dependency step added (plan \`sb-deps\`): ${specs}"$'\n'
+    fi
+    grep -Eq "${DEP_FILES_RE}" <<<"$3" || {
+        [[ -n ${DEPS_LINES} ]] && NOTES+="- Warning: the dependency step ran, but pyproject.toml/uv.lock did not change."$'\n'
+        return 0
+    }
+    if [[ -z ${DEPS_LINES} ]]; then
+        NOTES+="- Warning: dependency files changed, but the plan has no \`sb-deps\` block (changed by hand)."$'\n'
+    fi
+    # against public main, not PUB_BASE: on a repeat run PUB_BASE is the task branch with the step's earlier change
+    old="$(gitm --git-dir="${MPUB}" show "refs/heads/main:uv.lock" 2>/dev/null | lock_pkgs)" || old=""
+    new="$(gitm --git-dir="${MPUB}" show "$2:uv.lock" 2>/dev/null | lock_pkgs)" || new=""
+    added="$(comm -13 <(printf '%s\n' "${old}" | sed '/^$/d') <(printf '%s\n' "${new}" | sed '/^$/d'))"
+    removed="$(comm -23 <(cut -d' ' -f1 <<<"${old}" | sed '/^$/d' | sort -u) <(cut -d' ' -f1 <<<"${new}" | sed '/^$/d' | sort -u) | grep -c . || true)"
+    na="$(grep -c . <<<"${added}" || true)"
+    if [[ ${na} -gt 0 || ${removed} -gt 0 ]]; then
+        NOTES+="- uv.lock, new or changed (${na}): $(head -n 60 <<<"${added}" | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g')"
+        [[ ${na} -gt 60 ]] && NOTES+=" … $((na - 60)) more"
+        NOTES+="; removed: ${removed}."$'\n'
+    fi
+    if [[ -n ${DEPS_LINES} ]]; then
+        local snap want got f
+        snap="$(safe_read "$W/deps-after.sha256" 1000 || true)"
+        for f in pyproject.toml uv.lock; do
+            want="$(awk -v f="$f" '$2 == f { print $1 }' <<<"${snap}")"
+            got="$(gitm --git-dir="${MPUB}" show "$2:$f" 2>/dev/null | sha256sum | cut -d' ' -f1)"
+            if [[ -z ${want} || ${want} != "${got}" ]]; then
+                NOTES+="- Warning: ${f} differs from what the dependency step left (edited by hand during the run?)."$'\n'
+            fi
+        done
+    fi
 }
 
 # ---------------------------------------------------------------- reading GitHub
@@ -558,7 +752,9 @@ runner_ok() { # kind task head
     case ${CLAUDE_RUNNER} in
     wrapper)
         out="$(sudo -n "${CLAUDE_WRAPPER}" check </dev/null 2>&1)" || true
-        if [[ $out != ok ]]; then
+        RUNNER_DEPS=0
+        [[ $out == "ok deps" ]] && RUNNER_DEPS=1 # T-007: this wrapper/inner runs the dependency step
+        if [[ $out != ok && $out != "ok deps" ]]; then
             POLICY="sandbox wrapper self-check failed ($(head -c 300 <<<"${out}" | tr '\n' ';' | tr -c 'A-Za-z0-9 ._:;/=!-' '?'))"
             return 1
         fi
@@ -641,6 +837,10 @@ write_context() { # task branch head kind reason commentsfile
         printf -- '- Review file: private/docs/tasks/%s-review.md (%s)\n' "$1" "${review}"
         printf -- '- Docs-only mode: %s\n' "$([[ ${DOCS_ONLY} == 1 ]] && echo yes || echo no)"
         printf -- '- Runner: %s\n' "${CLAUDE_RUNNER}"
+        if [[ -n ${DEPS_LINES} ]]; then
+            printf -- '- Dependency step: the sandbox ran `uv add` for the plan'"'"'s `sb-deps` lines before this run (log: .sb-out/deps.log):\n'
+            sed '/^$/d; s/^/  - /' <<<"${DEPS_LINES}"
+        fi
         printf '\n## Branch vs. main (you have no git; this is the poller'"'"'s view)\n\n```\n'
         gitm -C "${MP}" log --oneline --no-decorate -n 30 "main..$3" || true
         gitm -C "${MP}" diff --stat=100 "main...$3" | tail -n 40 || true
@@ -827,6 +1027,10 @@ publish_execute() { # task branch head
         if grep -Eq "${DEP_FILES_RE}" <<<"${pch}"; then
             NOTES+="- Dependency change, owner check: $(grep -E "${DEP_FILES_RE}" <<<"${pch}" | safe_names)"$'\n'
         fi
+        deps_notes "${PUB_BASE}" "$pnew" "$(gitm --git-dir="${MPUB}" diff --name-only refs/heads/main "$pnew")"
+    elif [[ -n ${DEPS_LINES} ]]; then
+        # no change in this run; the task branch may carry the step's change from an earlier run
+        deps_notes "${PUB_BASE}" "${PUB_BASE}" "$(gitm --git-dir="${MPUB}" diff --name-only refs/heads/main "${PUB_BASE}")"
     fi
     # Public first: if it fails nothing is published. After the first push every failure blocks.
     PUBLIC_PR_NOTE=""
@@ -872,6 +1076,7 @@ run_task() { # task branch head kind reason commentsfile
     local rc=0 fails
     PUSHED_PRIV=""
     NOTES=""
+    DEPS_LINES=""
     DOCS_ONLY=0
     if [[ $4 == execute ]] && { [[ ${EXECUTE_DOCS_ONLY} == 1 ]] || brief_docs_only "$1" "$3"; }; then
         DOCS_ONLY=1
@@ -888,12 +1093,21 @@ run_task() { # task branch head kind reason commentsfile
     elif ! prepare_workdir "$1" "$2" "$3" "$4"; then
         sb_log "$1 could not prepare the work dir"
         rc=1
+    elif [[ $4 == execute ]] && ! deps_check "$1" "$3"; then
+        rc=3
+    elif [[ -n ${DEPS_LINES} ]] && ! printf '%s' "${DEPS_LINES}" >"$W/deps.list"; then
+        rc=1
     else
+        [[ -n ${DEPS_LINES} ]] && sb_log "$1 dependency step: $(grep -c . <<<"${DEPS_LINES}") spec(s) handed to the sandbox"
         write_context "$1" "$2" "$3" "$4" "$5" "$6"
         sb_log "$1 $4 run started (${5})"
         run_claude "$4" "$1" || rc=$?
         sb_log "$1 $4 run ended exit=${rc} runner=${CLAUDE_RUNNER} $(jq -r '"\(.subtype // "?") turns=\(.num_turns // "?") secs=\((.duration_ms // 0) / 1000 | floor)"' "$P/claude.json" 2>/dev/null || echo "(no json)")"
-        if [[ ${CLAUDE_RUNNER} == wrapper && $rc -ge 64 && $rc -le 75 ]]; then
+        if [[ ${CLAUDE_RUNNER} == wrapper && $rc -eq 71 ]]; then
+            safe_read "${OUT}/deps.log" 1000000 2>/dev/null | tail -n 30 >"$P/deps.log" || true
+            POLICY="dependency step failed (see deps.log in the poller's run dir)"
+            rc=3
+        elif [[ ${CLAUDE_RUNNER} == wrapper && $rc -ge 64 && $rc -le 75 ]]; then
             # The wrapper refused or found something (see its exit codes); never retried silently.
             POLICY="the sandbox wrapper refused or flagged the run (exit ${rc}, see claude.err in the poller's run dir)"
             rc=3
@@ -934,6 +1148,165 @@ run_task() { # task branch head kind reason commentsfile
     state_save
 }
 
+# ---------------------------------------------------------------- deploy lane (T-007, ADR-020)
+DEPLOY_SEP='----- sb-deploy detail -----'
+DEPLOY_MAX_LINES=60
+DEPLOY_RETRY_MAX=3 # exit 66 (fetch/sha race) and 75 (an earlier sb-deploy still holds its lock) are retried on
+                   # later polls, up to this many tries per label event
+
+# Script output made safe for a comment: no control characters, no poller markers, no code fences; capped.
+defuse_out() { # file
+    tr -d '\000-\010\013-\037\177' <"$1" |
+        sed -e 's/<!-- sb-agent/<!-- removed:sb-agent/g' -e "s/\`\`\`/'''/g" |
+        head -n "${DEPLOY_MAX_LINES}" | head -c "${COMMENT_MAX}"
+}
+
+dstate() { jq -r "($1) // empty" "$2" 2>/dev/null || true; }
+dstate_set() { # file event tries finished
+    jq -n --arg e "$2" --argjson t "$3" --argjson f "$4" '{event: $e, tries: $t, finished: $f}' >"$1.tmp" && mv "$1.tmp" "$1"
+}
+
+deploy_note() { # pr text  (comment on the public PR)
+    printf '%s\n' "$2" >"${SB_STATE_DIR}/deploy/note.md"
+    comment_on "${PUBLIC_REPO}" "$1" "${SB_STATE_DIR}/deploy/note.md" >/dev/null ||
+        sb_log "warn: could not comment on ${PUBLIC_REPO}#$1"
+}
+
+# One public PR with the label `deploy`. Returns 0 when it used this poll's deploy slot, 1 otherwise.
+deploy_pr() { # pr
+    local pr=$1 ev id login type prj merged st msha head sha sf rc=0 tries out task ppr ok
+    sf="${SB_STATE_DIR}/deploy/${pr}.json"
+    ev="$(api_list "repos/${PUBLIC_REPO}/issues/${pr}/events?per_page=100" |
+        jq -c '[.[] | select(.event == "labeled" and .label.name == "deploy")] | last // empty')" || return 1
+    [[ -n $ev ]] || return 1
+    id="$(jq -r '.id // ""' <<<"${ev}")"
+    login="$(jq -r '.actor.login // ""' <<<"${ev}")"
+    type="$(jq -r '.actor.type // ""' <<<"${ev}")"
+    [[ $id =~ ^[0-9]+$ ]] || return 1
+    if [[ $login != "${OWNER_LOGIN}" || $type != User ]]; then
+        label_del_on "${PUBLIC_REPO}" "$pr" deploy
+        deploy_note "$pr" "Label \`deploy\` ignored: set by ${login}; only the owner can deploy."
+        sb_log "deploy: ignored label on ${PUBLIC_REPO}#${pr} (event ${id}) by ${login}: not the owner"
+        return 1
+    fi
+    if [[ ${DEPLOY_ENABLED} != 1 ]]; then
+        if [[ "$(cat "${sf%.json}.notice" 2>/dev/null)" != "$id" ]]; then
+            deploy_note "$pr" "Deploy lane not enabled on the server (\`DEPLOY_ENABLED\` is not 1). The label stays; it deploys once the lane is on."
+            printf '%s' "$id" >"${sf%.json}.notice"
+            sb_log "deploy: ${PUBLIC_REPO}#${pr} labelled, lane not enabled"
+        fi
+        return 1
+    fi
+    if [[ "$(dstate .event "$sf")" == "$id" && "$(dstate .finished "$sf")" == true ]]; then
+        label_del_on "${PUBLIC_REPO}" "$pr" deploy # an earlier removal failed; never deploy twice per event
+        return 1
+    fi
+    prj="$(api "repos/${PUBLIC_REPO}/pulls/${pr}")" || return 1
+    merged="$(jq -r '.merged // false' <<<"${prj}")"
+    st="$(jq -r '.state // ""' <<<"${prj}")"
+    msha="$(jq -r '.merge_commit_sha // ""' <<<"${prj}")"
+    head="$(jq -r '.head.ref // ""' <<<"${prj}")"
+    if [[ $merged != true ]]; then
+        if [[ $st == open ]]; then
+            log_ignored_once "deploy-${pr}" "$id" "deploy label on ${PUBLIC_REPO}#${pr}: PR not merged yet, waiting"
+            return 1
+        fi
+        label_del_on "${PUBLIC_REPO}" "$pr" deploy
+        deploy_note "$pr" "Label \`deploy\` removed: this PR was closed without a merge."
+        dstate_set "$sf" "$id" 0 true
+        sb_log "deploy: ${PUBLIC_REPO}#${pr} closed unmerged, label removed"
+        return 1
+    fi
+    gitr -C "${MPUB}" fetch -q origin "+refs/heads/main:refs/heads/main" || {
+        sb_log "deploy: fetch of public main failed, retry next poll"
+        return 1
+    }
+    if [[ ! $msha =~ ^[0-9a-f]{40}$ ]] || ! gitm -C "${MPUB}" cat-file -e "${msha}^{commit}" 2>/dev/null ||
+        ! gitm -C "${MPUB}" merge-base --is-ancestor "${msha}" refs/heads/main; then
+        label_del_on "${PUBLIC_REPO}" "$pr" deploy
+        deploy_note "$pr" "Label \`deploy\` removed: the merge commit of this PR is not on \`main\`."
+        dstate_set "$sf" "$id" 0 true
+        sb_log "deploy: ${PUBLIC_REPO}#${pr} merge commit not on main, label removed"
+        return 1
+    fi
+    sha="$(gitm -C "${MPUB}" rev-parse refs/heads/main)"
+    [[ $sha =~ ^[0-9a-f]{40}$ ]] || return 1
+    tries=1
+    [[ "$(dstate .event "$sf")" == "$id" ]] && tries=$(($(dstate .tries "$sf") + 1))
+    dstate_set "$sf" "$id" "$tries" false || {
+        sb_log "deploy: could not write the deploy state, not deploying"
+        return 1
+    }
+    out="${SB_STATE_DIR}/deploy/run.out"
+    sb_log "deploy: ${PUBLIC_REPO}#${pr} -> sb-deploy ${sha:0:12} (try ${tries})"
+    (
+        TOKEN=""
+        exec 9>&- timeout --kill-after=60s "$(to_secs "${DEPLOY_TIMEOUT}")s" sudo -n "${SB_DEPLOY}" "${sha}" \
+            </dev/null >"${out}" 2>"${out}.err"
+    ) || rc=$?
+    sb_log "deploy: sb-deploy ${sha:0:12} exit=${rc}"
+    if [[ ($rc -eq 66 || $rc -eq 75) && $tries -lt ${DEPLOY_RETRY_MAX} ]]; then
+        sb_log "deploy: main moved, the fetch failed or sb-deploy is busy (${rc}), retry next poll"
+        return 0
+    fi
+    sb_token || sb_log "warn: token refresh after the deploy failed"
+    awk -v s="${DEPLOY_SEP}" '$0 == s { exit } { print }' "${out}" >"${out}.public"
+    awk -v s="${DEPLOY_SEP}" 'f { print } $0 == s { f = 1 }' "${out}" >"${out}.detail"
+    ok="FAILED (exit ${rc}$([[ $rc -eq 124 ]] && echo ', time limit' || true))"
+    [[ $rc -eq 0 ]] && ok="ok"
+    {
+        printf '**Deploy of `main` at `%s`: %s**\n\n```text\n' "${sha:0:12}" "${ok}"
+        if [[ -s ${out}.public ]]; then
+            defuse_out "${out}.public"
+        else
+            printf 'no summary from sb-deploy (64 usage, 67 config/not root, 75 busy, 124 poller time limit); see the server\n'
+        fi
+        printf '```\n'
+        [[ $rc -eq 0 ]] || printf '\nNo automatic rollback. The summary names the previous sha; see runbook O19.\n'
+    } >"${SB_STATE_DIR}/deploy/comment.md"
+    comment_on "${PUBLIC_REPO}" "$pr" "${SB_STATE_DIR}/deploy/comment.md" >/dev/null ||
+        sb_log "warn: could not post the deploy result on ${PUBLIC_REPO}#${pr}"
+    # The detail part (hosts, ports, paths) goes only to the private task PR, if there is one.
+    if [[ $head =~ ^task/(T-[0-9]{3})(-[a-z0-9-]+)?$ && -s ${out}.detail ]]; then
+        task="${BASH_REMATCH[1]}"
+        ppr="$(jq -r '.pr // empty' "$(state_file "${task}")" 2>/dev/null || true)"
+        if [[ $ppr =~ ^[0-9]+$ ]]; then
+            {
+                printf 'Deploy detail for code PR %s#%s at `%s` (%s):\n\n```text\n' "${PUBLIC_REPO}" "$pr" "${sha:0:12}" "${ok}"
+                defuse_out "${out}.detail"
+                printf '```\n'
+            } >"${SB_STATE_DIR}/deploy/detail.md"
+            comment "$ppr" "${SB_STATE_DIR}/deploy/detail.md" >/dev/null ||
+                sb_log "warn: could not post the deploy detail on #${ppr}"
+        fi
+    fi
+    if [[ $rc -eq 0 ]]; then
+        label_add_on "${PUBLIC_REPO}" "$pr" deployed || sb_log "warn: could not add label deployed"
+        label_del_on "${PUBLIC_REPO}" "$pr" deploy-failed
+    else
+        label_add_on "${PUBLIC_REPO}" "$pr" deploy-failed || sb_log "warn: could not add label deploy-failed"
+        label_del_on "${PUBLIC_REPO}" "$pr" deployed
+    fi
+    label_del_on "${PUBLIC_REPO}" "$pr" deploy
+    dstate_set "$sf" "$id" "$tries" true
+    return 0
+}
+
+# After the task loop: at most one deploy per poll, and only in a poll without a Claude run.
+deploy_lane() {
+    local list pr
+    [[ -e ${RUN_MARK} ]] && return 0
+    list="$(api "repos/${PUBLIC_REPO}/issues?labels=deploy&state=all&per_page=30")" || {
+        sb_log "warn: deploy label query failed"
+        return 0
+    }
+    for pr in $(jq -r '[.[] | select(.pull_request != null) | .number] | sort | .[]' <<<"${list}"); do
+        [[ $pr =~ ^[0-9]+$ ]] || continue
+        deploy_pr "$pr" && return 0
+    done
+    return 0
+}
+
 # Tasks whose branch is gone are closed; their state is removed 30 days later.
 close_vanished() { # file with current task branches
     local f b
@@ -951,7 +1324,7 @@ close_vanished() { # file with current task branches
 }
 
 main() {
-    mkdir -p "${SB_STATE_DIR}/tasks" "${SB_STATE_DIR}/ignored" "${SB_STATE_DIR}/run" "${SB_MIRROR}"
+    mkdir -p "${SB_STATE_DIR}/tasks" "${SB_STATE_DIR}/ignored" "${SB_STATE_DIR}/run" "${SB_STATE_DIR}/deploy" "${SB_MIRROR}"
     [[ ${CLAUDE_RUNNER} == wrapper ]] || mkdir -p "${SB_WORK}" # in wrapper mode root owns the work root
     chmod 700 "${SB_STATE_DIR}"
     exec 9>"${SB_STATE_DIR}/lock"
@@ -963,6 +1336,7 @@ main() {
     sb_token || sb_die "could not get a GitHub token"
     ensure_mirrors
     ensure_labels
+    ensure_public_labels
     local refs sha ref branch task n=0 rc
     refs="$(gitr ls-remote --heads "${PRIVATE_URL}")" || sb_die "ls-remote of the private repo failed"
     : >"${SB_STATE_DIR}/branches"
@@ -1003,7 +1377,17 @@ main() {
     cut -d' ' -f1 "${SB_STATE_DIR}/branches" >"${SB_STATE_DIR}/branches.names"
     close_vanished "${SB_STATE_DIR}/branches.names"
     [[ $n -gt 0 ]] || sb_log "no task branches"
+    set +e
+    (
+        set -e
+        deploy_lane
+    )
+    rc=$?
+    set -e
+    [[ $rc -eq 0 ]] || sb_log "deploy lane error (exit ${rc}), skipped this poll"
     rm -f "${RUN_MARK}" "${SB_STATE_DIR}/tmp-cur.json" "${SB_STATE_DIR}/tmp-st0.json"
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
