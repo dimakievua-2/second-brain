@@ -82,6 +82,78 @@ def test_simplex_is_private_and_isolated():
     assert simplex["restart"] == "unless-stopped"
 
 
+def _binds(svc):
+    return [v for v in svc.get("volumes", []) if isinstance(v, dict) and v.get("type") == "bind"]
+
+
+def _sources(svc):
+    return [v["source"].replace("${DATA_ROOT:-/srv/secondbrain}", "") for v in _binds(svc)]
+
+
+def test_every_data_bind_refuses_to_create_the_host_path():
+    doc = yaml.safe_load(COMPOSE.read_text())
+    for name, svc in doc["services"].items():
+        for v in _binds(svc):
+            if "${DATA_ROOT" in v["source"]:
+                assert v["bind"]["create_host_path"] is False, (name, v["source"])
+
+
+def test_inbox_is_shared_by_backend_and_simplex_only_with_group():
+    doc = yaml.safe_load(COMPOSE.read_text())
+    for name, svc in doc["services"].items():
+        has_inbox = "/inbox" in _sources(svc)
+        assert has_inbox == (name in ("backend", "simplex")), name
+        assert (svc.get("group_add") == ["10010"]) == (name in ("backend", "simplex")), name
+
+
+def test_files_and_backend_secrets_only_on_backend_secrets_read_only():
+    doc = yaml.safe_load(COMPOSE.read_text())
+    for name, svc in doc["services"].items():
+        sources = _sources(svc)
+        for private in ("/files", "/secrets/backend"):
+            assert (private in sources) == (name == "backend"), (name, private)
+        for source in sources:  # the bot never sees secrets or files, wholesale mounts included
+            assert name != "simplex" or source in ("/simplex", "/inbox")
+    backend = doc["services"]["backend"]
+    secrets = next(v for v in _binds(backend) if v["source"].endswith("/secrets/backend"))
+    assert secrets["read_only"] is True and secrets["target"] == "/run/sb-secrets"
+    targets = {v["target"] for v in _binds(backend)}
+    assert {"/data/files", "/data/inbox", "/run/sb-secrets"} <= targets
+
+
+def test_backend_gnupg_home_is_a_small_private_tmpfs():
+    doc = yaml.safe_load(COMPOSE.read_text())
+    assert doc["services"]["backend"]["tmpfs"] == [
+        "/run/sb-gnupg:uid=10001,gid=10001,mode=0700,size=16m"
+    ]
+    assert "tmpfs" not in doc["services"]["simplex"]
+
+
+def test_db_tests_run_without_the_job_runner():
+    doc = yaml.safe_load(COMPOSE.read_text())
+    assert doc["services"]["backend-test"]["environment"]["JOBS_ENABLED"] == "false"
+
+
+def test_postgres_image_is_pinned_by_digest():
+    doc = yaml.safe_load(COMPOSE.read_text())
+    assert DIGEST.search(doc["services"]["postgres"]["image"])
+
+
+def test_backend_dockerfile_pins_base_by_digest_and_installs_gnupg():
+    text = (DEPLOY.parent / "Dockerfile").read_text()
+    for image in re.findall(r"^FROM\s+(\S+)", text, flags=re.M):
+        if image != "base":
+            assert DIGEST.search(image), image
+    assert re.search(r"apt-get install -y --no-install-recommends gnupg", text)
+
+
+def test_simplex_entrypoint_writes_group_readable_files_to_the_inbox():
+    text = (DEPLOY / "simplex" / "entrypoint.sh").read_text()
+    assert re.search(r"^umask 0007$", text, flags=re.M)
+    assert "--files-folder /inbox" in text
+    assert "--create-bot-allow-files" in text
+
+
 def test_simplex_dockerfile_is_pinned():
     assert check_dockerfile(SIMPLEX_DOCKERFILE.read_text()) == []
 

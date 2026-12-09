@@ -24,6 +24,14 @@ class Settings(BaseSettings):
     app_timezone: str = "Europe/Berlin"
     simplex_enabled: bool = True
     simplex_ws_url: str = "ws://simplex:5225"
+    jobs_enabled: bool = True
+    file_store_enabled: bool = True
+    files_dir: str = "/data/files"
+    inbox_dir: str = "/data/inbox"
+    secrets_dir: str = "/run/sb-secrets"
+    gpg_tmp_dir: str = "/run/sb-gnupg"
+    # Optional: 40-hex fingerprint of the encryption subkey. Empty = the single one in the keyring.
+    file_gpg_recipient: str = ""
 
     def database_url(self, database: str | None = None) -> URL:
         """SQLAlchemy URL; the password is quoted by SQLAlchemy, never concatenated."""

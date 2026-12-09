@@ -26,6 +26,8 @@ class ChannelMessage(IdMixin, Base):
     direction: Mapped[str] = mapped_column(Text, nullable=False)
     external_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Sender's file name: metadata only, sanitised by the adapter, never a path, never logged.
+    file_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=sql_text("now()")
@@ -34,6 +36,7 @@ class ChannelMessage(IdMixin, Base):
     __table_args__ = (
         CheckConstraint("channel IN ('" + "','".join(CHANNELS) + "')", name="channel_valid"),
         CheckConstraint("direction IN ('" + "','".join(DIRECTIONS) + "')", name="direction_valid"),
+        CheckConstraint("file_name IS NULL OR char_length(file_name) <= 255", name="file_name_len"),
         Index(
             "uq_channel_message_channel_external_id",
             "channel",

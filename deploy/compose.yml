@@ -5,9 +5,11 @@
 # refuses to start the container instead of creating an empty directory on the bare mountpoint.
 # Start these services with scripts/unlock_data_volume.sh, which checks the mount first.
 #
-# Services: postgres (no host port), backend (applies migrations, serves /health on 127.0.0.1:8000),
-# backend-test (profile "test", DB tests), ollama, simplex (SimpleX CLI, private network "chat",
-# data in ${DATA_ROOT}/simplex owned by uid 10002).
+# Services: postgres (no host port), backend (applies migrations, serves /health on 127.0.0.1:8000,
+# stores encrypted files), backend-test (profile "test", DB tests), ollama, simplex (SimpleX CLI,
+# private network "chat", data in ${DATA_ROOT}/simplex owned by uid 10002).
+# Only backend + simplex share ${DATA_ROOT}/inbox (group 10010); only backend sees files/ and
+# secrets/backend. The data directories must exist before start (create_host_path: false).
 #
 # Ollama keeps its (public) models outside the encrypted volume so it works without an unlock.
 
@@ -16,7 +18,7 @@ name: secondbrain
 services:
 
   postgres:
-    image: pgvector/pgvector:pg18
+    image: pgvector/pgvector:pg18@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
     restart: unless-stopped
     # POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD come from the env file on the encrypted
     # volume. Not required at parse time, so Ollama can be managed while the volume is locked;
@@ -58,6 +60,29 @@ services:
       timeout: 5s
       retries: 6
       start_period: 20s
+    # Group 10010 lets the backend read (and delete) files the SimpleX container drops in the inbox.
+    group_add: ["10010"]
+    # Writable gpg home in RAM only: the key material is copied here from the read-only mount.
+    tmpfs:
+      - /run/sb-gnupg:uid=10001,gid=10001,mode=0700,size=16m
+    volumes:
+      - type: bind
+        source: ${DATA_ROOT:-/srv/secondbrain}/files
+        target: /data/files
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DATA_ROOT:-/srv/secondbrain}/inbox
+        target: /data/inbox
+        bind:
+          create_host_path: false
+      # Backend key material (gnupg/ with the encryption subkey only, hmac.key). Never in simplex.
+      - type: bind
+        source: ${DATA_ROOT:-/srv/secondbrain}/secrets/backend
+        target: /run/sb-secrets
+        read_only: true
+        bind:
+          create_host_path: false
     # No depends_on simplex: the API and /health work without the bot.
     networks:
       - secondbrain
@@ -83,6 +108,13 @@ services:
         target: /data
         bind:
           create_host_path: false
+      # Shared inbox: the CLI writes received files here (umask 0007, group 10010).
+      - type: bind
+        source: ${DATA_ROOT:-/srv/secondbrain}/inbox
+        target: /inbox
+        bind:
+          create_host_path: false
+    group_add: ["10010"]
     # If the CLI exits on stdin EOF (see entrypoint), add: stdin_open: true and tty: true
     networks:
       - chat
@@ -99,6 +131,7 @@ services:
         required: false
     environment:
       SB_TEST_FROM_ENV: "1"
+      JOBS_ENABLED: "false"
     volumes:
       - ../tests:/app/tests:ro
     depends_on:

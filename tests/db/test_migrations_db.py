@@ -42,6 +42,26 @@ def test_up_down_up(cfg, engine):
     command.upgrade(cfg, "head")
 
 
+def test_0004_down_and_up_again(cfg, engine):
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0003_simplex_pairing")
+    with engine.connect() as c:
+        tables = set(
+            c.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'")).scalars()
+        )
+        cols = set(
+            c.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name='channel_message'"
+                )
+            ).scalars()
+        )
+    assert "document" not in tables and "message_document" not in tables
+    assert "file_name" not in cols
+    command.upgrade(cfg, "head")
+
+
 def test_defaults_and_check(cfg, engine):
     command.upgrade(cfg, "head")
     with engine.begin() as c:

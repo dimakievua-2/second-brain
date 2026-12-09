@@ -6,25 +6,35 @@ Logs hold ids, event type names and counts only: never message text, links or na
 from __future__ import annotations
 
 import logging
+import queue
+import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from secondbrain.modules.channels.simplex import protocol
 from secondbrain.modules.channels.simplex.client import Client
 from secondbrain.modules.channels.simplex.protocol import Frame, IncomingItem, ProtocolError
 from secondbrain.modules.channels.simplex.store import PairingRow, Store
 from secondbrain.modules.channels.simplex.transport import TransportClosed
+from secondbrain.modules.documents import inbox as inbox_mod
+from secondbrain.modules.documents.ingest import (
+    REPLY_NOT_RECEIVED,
+    REPLY_TOO_BIG,
+    REPLY_UNSUPPORTED,
+)
 
 logger = logging.getLogger(__name__)
 
 REPLY_TEXT = "Got it ✓"
 REPLY_PING = "pong"
-REPLY_FILES = "Files come in the next version."
+FILE_TIMEOUT = timedelta(minutes=10)
 
 
 def reply_for(item: IncomingItem) -> str:
     if item.kind != "text":
-        return REPLY_FILES
+        return REPLY_UNSUPPORTED
     if (item.text or "").strip().lower() == "/ping":
         return REPLY_PING
     return REPLY_TEXT
@@ -34,13 +44,32 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+@dataclass
+class _Pending:
+    name: str  # our own inbox name `<uuid>.part`
+    contact_id: str
+    user_id: uuid.UUID
+    deadline: datetime
+
+
 class SimplexService:
-    def __init__(self, client: Client, store: Store, now: Callable[[], datetime] = utcnow) -> None:
+    def __init__(
+        self,
+        client: Client,
+        store: Store,
+        now: Callable[[], datetime] = utcnow,
+        *,
+        inbox_dir: str | Path | None = None,
+        outbox: queue.Queue[tuple[uuid.UUID, str]] | None = None,
+    ) -> None:
         self._c = client
         self._store = store
         self._now = now
+        self._inbox = Path(inbox_dir) if inbox_dir else None  # None = files are not accepted
+        self._outbox = outbox
         self._user_id: int | None = None
         self._gone: set[str] = set()  # contacts already deleted (avoid repeats)
+        self._pending: dict[int, _Pending] = {}  # file id -> accepted offer
         self.paired = False
 
     # ---- startup -------------------------------------------------------------------------
@@ -48,7 +77,26 @@ class SimplexService:
     def start(self) -> None:
         self._user_id = self._c.load_user()
         self.paired = self._store.owner_paired()
+        if self._inbox is not None:
+            self._ensure_files_on()
         self._reconcile()
+
+    def _ensure_files_on(self) -> None:
+        """Turn the files preference on for the bot profile (idempotent, at every connect)."""
+        assert self._user_id is not None
+        try:
+            profile = protocol.parse_profile(self._c.request(protocol.cmd_active_user()))
+            if profile is None:
+                logger.warning("simplex: profile unreadable, files preference not checked")
+                return
+            if protocol.files_allowed(profile):
+                return
+            self._c.request(
+                protocol.cmd_update_profile(self._user_id, protocol.with_files_on(profile))
+            )
+            logger.info("simplex: files preference turned on")
+        except ProtocolError as exc:
+            logger.warning("simplex: could not turn files on (%s)", exc)
 
     def _reconcile(self) -> None:
         """Delete every contact that is neither the owner nor a pending invited connection."""
@@ -85,6 +133,7 @@ class SimplexService:
             except ProtocolError as exc:
                 logger.info("simplex: dropping pending connection failed (%s)", exc)
             self._store.clear_conn(pairing_id)  # one attempt only
+        self._expire_files()
 
     def _invite(self, row: PairingRow) -> None:
         assert self._user_id is not None
@@ -113,6 +162,8 @@ class SimplexService:
         if frame.type == "newChatItems":
             for item in protocol.parse_new_items(frame):
                 self._on_item(item)
+        elif frame.type in protocol.FILE_EVENT_TYPES:
+            self._on_file_event(protocol.parse_file_event(frame))
         elif frame.type == "contactConnected":
             self._on_connected(protocol.parse_contact(frame))
         elif frame.type == "contactDeletedByContact":
@@ -131,13 +182,136 @@ class SimplexService:
                 logger.warning("simplex: message from unknown contact %s ignored", item.contact_id)
                 self._delete_contact(item.contact_id)
             return
+        if item.kind == "file" and self._inbox is not None:
+            self._on_file_offer(user_id, item)
+            return
         received_at = item.sent_at or self._now()
         if not self._store.insert_in(user_id, item.external_id, item.text, received_at):
             logger.info("simplex: redelivered item %s skipped", item.external_id)
             return
-        reply = reply_for(item)
-        self._c.request(protocol.cmd_send_text(item.contact_id, reply))
-        self._store.insert_out(user_id, reply, self._now())
+        self._send(item.contact_id, user_id, reply_for(item))
+
+    def _send(self, contact_id: str, user_id: uuid.UUID, text: str) -> None:
+        self._c.request(protocol.cmd_send_text(contact_id, text))
+        self._store.insert_out(user_id, text, self._now())
+
+    # ---- files ---------------------------------------------------------------------------
+
+    def _on_file_offer(self, user_id: uuid.UUID, item: IncomingItem) -> None:
+        assert self._inbox is not None and item.file_id is not None
+        if item.file_id in self._pending:
+            logger.info("simplex: file offer %s already accepted", item.file_id)
+            return
+        size = item.file_size
+        if size is None or size > inbox_mod.MAX_FILE_BYTES:
+            received_at = item.sent_at or self._now()
+            if self._store.insert_in(user_id, item.external_id, item.caption, received_at):
+                self._send(
+                    item.contact_id, user_id, REPLY_NOT_RECEIVED if size is None else REPLY_TOO_BIG
+                )
+            return  # never received
+        name = inbox_mod.new_inbox_name()
+        self._pending[item.file_id] = _Pending(
+            name, item.contact_id, user_id, self._now() + FILE_TIMEOUT
+        )
+        try:
+            frame = self._c.request(
+                # Bare name: the CLI resolves it inside its --files-folder (its own mount of the
+                # inbox, a different path than ours).
+                protocol.cmd_receive_file(item.file_id, name)
+            )
+        except ProtocolError as exc:
+            # An inline file may already be on its way; completion or the timeout decides.
+            logger.info("simplex: accepting file %s not confirmed (%s)", item.file_id, exc)
+            return
+        if frame.type == "rcvFileAcceptedSndCancelled":
+            self._file_failed(item.file_id, item.contact_id, user_id)
+
+    def _on_file_event(self, ev: protocol.FileEvent) -> None:
+        if self._inbox is None:
+            return
+        pend = self._pending.get(ev.file_id) if ev.file_id is not None else None
+        contact_id = ev.contact_id or (pend.contact_id if pend else None)
+        user_id = self._store.find_owner(contact_id) if contact_id else None
+        if contact_id is None or user_id is None:
+            logger.warning("simplex: file event %s from unknown contact ignored", ev.type)
+            return
+        if ev.type == "rcvFileComplete":
+            self._file_complete(ev, contact_id, user_id)
+        else:
+            self._file_failed(ev.file_id, contact_id, user_id)
+
+    def _file_complete(self, ev: protocol.FileEvent, contact_id: str, user_id: uuid.UUID) -> None:
+        assert self._inbox is not None
+        pend = self._pending.pop(ev.file_id, None) if ev.file_id is not None else None
+        try:
+            if ev.file_path is None or ev.external_id is None:
+                raise inbox_mod.IntakeError("incomplete_event")
+            name = inbox_mod.intake_file(self._inbox, ev.file_path)
+        except inbox_mod.IntakeError as exc:
+            logger.warning("simplex: received file refused (%s)", exc)
+            if pend is not None:
+                inbox_mod.delete_quiet(self._inbox / pend.name)
+            self._send(contact_id, user_id, REPLY_NOT_RECEIVED)
+            return
+        try:
+            message_id = self._store.insert_file_message(
+                user_id,
+                ev.external_id,
+                ev.caption,
+                protocol.sanitize_file_name(ev.file_name),
+                ev.sent_at or self._now(),
+                name,
+            )
+        except Exception as exc:  # noqa: BLE001 - no plaintext may linger without a job
+            logger.error("simplex: storing file message failed (%s)", type(exc).__name__)
+            inbox_mod.delete_quiet(self._inbox / name)
+            self._send(contact_id, user_id, REPLY_NOT_RECEIVED)
+            return
+        if message_id is None:
+            logger.info("simplex: redelivered file item %s skipped", ev.external_id)
+            inbox_mod.delete_quiet(self._inbox / name)
+
+    def _file_failed(self, file_id: int | None, contact_id: str, user_id: uuid.UUID) -> None:
+        assert self._inbox is not None
+        pend = self._pending.pop(file_id, None) if file_id is not None else None
+        if pend is None:
+            return  # nothing we accepted (or already answered)
+        inbox_mod.delete_quiet(self._inbox / pend.name)
+        try:
+            self._send(contact_id, user_id, REPLY_NOT_RECEIVED)
+        except ProtocolError as exc:  # at most once; must not end the session
+            logger.warning("simplex: failure reply not sent (%s)", exc)
+
+    def _expire_files(self) -> None:
+        now = self._now()
+        for file_id, pend in list(self._pending.items()):
+            if pend.deadline > now:
+                continue
+            try:
+                self._c.request(protocol.cmd_cancel_file(file_id))
+            except ProtocolError as exc:
+                logger.info("simplex: cancelling file %s failed (%s)", file_id, exc)
+            self._file_failed(file_id, pend.contact_id, pend.user_id)
+
+    def drain_outbox(self) -> None:
+        """Send the replies the job runner queued (at most once: a failed send is dropped)."""
+        if self._outbox is None:
+            return
+        while True:
+            try:
+                message_id, text = self._outbox.get_nowait()
+            except queue.Empty:
+                return
+            target = self._store.contact_for_message(message_id)
+            if target is None:
+                logger.info("simplex: no contact for reply to message %s", message_id)
+                continue
+            user_id, contact_id = target
+            try:
+                self._send(contact_id, user_id, text)
+            except ProtocolError as exc:
+                logger.warning("simplex: reply to message %s not sent (%s)", message_id, exc)
 
     def _on_connected(self, contact: protocol.ContactRef) -> None:
         now = self._now()

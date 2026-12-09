@@ -57,7 +57,30 @@ def test_ok():
         "db": "ok",
         "schema": "0001_foundation",
         "simplex": "disabled",
+        "jobs": "disabled",
+        "file_store": "disabled",
     }
+
+
+def test_jobs_and_file_store_fields_follow_state():
+    app = create_app()
+    app.dependency_overrides[get_connector] = lambda: lambda: FakeConn("0004_documents")
+    app.state.job_runner = FakeRunner("running")
+    app.state.file_store = "missing_keys"
+    body = TestClient(app).get("/health").json()
+    assert body["jobs"] == "running" and body["file_store"] == "missing_keys"
+
+
+def test_components_are_in_the_503_body():
+    app = create_app()
+    app.dependency_overrides[get_connector] = lambda: _raise(
+        OperationalError("connect", {}, Exception(SECRET))
+    )
+    app.state.job_runner = FakeRunner("stopped")
+    app.state.file_store = "ok"
+    r = TestClient(app).get("/health")
+    assert r.status_code == 503
+    assert r.json()["jobs"] == "stopped" and r.json()["file_store"] == "ok"
 
 
 class FakeRunner:
@@ -99,7 +122,13 @@ def test_degraded(connector, caplog):
     with caplog.at_level(logging.DEBUG):
         r = _client(connector).get("/health")
     assert r.status_code == 503
-    assert r.json() == {"status": "degraded", "db": "unavailable", "simplex": "disabled"}
+    assert r.json() == {
+        "status": "degraded",
+        "db": "unavailable",
+        "simplex": "disabled",
+        "jobs": "disabled",
+        "file_store": "disabled",
+    }
     assert SECRET not in r.text
     log = caplog.text
     assert "db unavailable" in log

@@ -8,6 +8,7 @@ fields are ignored. Nothing here logs; callers log type names only, never conten
 from __future__ import annotations
 
 import json
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -57,6 +58,30 @@ def cmd_contacts(user_id: int) -> str:
 
 def cmd_reject(request_id: int | str) -> str:
     return f"/_reject {int(request_id)}"
+
+
+PROFILE_KEYS = (
+    "displayName",
+    "fullName",
+    "shortDescr",
+    "image",
+    "contactLink",
+    "peerType",
+    "preferences",
+)
+
+
+def cmd_update_profile(user_id: int, profile: dict[str, Any]) -> str:
+    return f"/_profile {int(user_id)} {json.dumps(profile, ensure_ascii=False)}"
+
+
+def cmd_receive_file(file_id: int | str, path: str) -> str:
+    """Accept a file offer and write it to `path` (our own `<uuid>.part` name), unencrypted."""
+    return f"/freceive {int(file_id)} encrypt=off {path}"
+
+
+def cmd_cancel_file(file_id: int | str) -> str:
+    return f"/fcancel {int(file_id)}"
 
 
 # ---- frames ---------------------------------------------------------------------------------
@@ -158,9 +183,42 @@ class ContactRef:
 class IncomingItem:
     contact_id: str
     external_id: str
-    kind: str  # "text" or "other"
-    text: str | None
+    kind: str  # "text", "file" (has a file offer) or "other"
+    text: str | None  # text message body (kind "text" only)
     sent_at: datetime | None
+    caption: str | None = None  # text that came with a file
+    file_id: int | None = None
+    file_name: str | None = None  # as sent: untrusted metadata, never a path
+    file_size: int | None = None
+
+
+@dataclass(frozen=True)
+class FileEvent:
+    """rcvFileComplete / rcvFileError / rcvFileSndCancelled, reduced to what the adapter needs."""
+
+    type: str
+    contact_id: str | None
+    external_id: str | None
+    file_id: int | None
+    file_path: str | None
+    file_name: str | None
+    file_size: int | None
+    caption: str | None
+    sent_at: datetime | None
+
+
+MAX_FILE_NAME_CHARS = 255
+
+
+def sanitize_file_name(name: object) -> str | None:
+    """Metadata copy of a sender's file name: no control characters, no path separators."""
+    if not isinstance(name, str):
+        return None
+    cleaned = "".join(
+        c for c in name if c not in "/\\" and not unicodedata.category(c).startswith("C")
+    )
+    cleaned = cleaned.strip()[:MAX_FILE_NAME_CHARS].strip()
+    return cleaned or None
 
 
 def _validate(model: type[_M], resp: dict[str, Any]) -> Any:
@@ -242,13 +300,69 @@ def parse_new_items(frame: Frame) -> list[IncomingItem]:
         msg = _dig(content, "msgContent")
         text = _dig(msg, "text")
         is_text = _dig(msg, "type") == "text" and isinstance(text, str)
+        file = _dig(entry, "chatItem", "file")
+        file_id = _dig(file, "fileId")
+        has_file = not is_text and isinstance(file_id, int) and not isinstance(file_id, bool)
+        size = _dig(file, "fileSize")
         out.append(
             IncomingItem(
                 contact_id=str(contact_id),
                 external_id=str(item_id),
-                kind="text" if is_text else "other",
+                kind="text" if is_text else ("file" if has_file else "other"),
                 text=text if is_text else None,
                 sent_at=_parse_ts(_dig(entry, "chatItem", "meta", "itemTs")),
+                caption=text if has_file and isinstance(text, str) and text else None,
+                file_id=file_id if has_file else None,
+                file_name=_dig(file, "fileName") if has_file else None,
+                file_size=size if has_file and isinstance(size, int) else None,
             )
         )
     return out
+
+
+FILE_EVENT_TYPES = frozenset({"rcvFileComplete", "rcvFileError", "rcvFileSndCancelled"})
+
+
+def parse_file_event(frame: Frame) -> FileEvent:
+    """Tolerant: whatever is missing stays None (the caller fails closed)."""
+    ci = frame.resp.get("chatItem") or frame.resp.get("chatItem_")
+    chat_item = _dig(ci, "chatItem")
+    file = _dig(chat_item, "file")
+    transfer = frame.resp.get("rcvFileTransfer")
+    file_id = _dig(file, "fileId")
+    if not isinstance(file_id, int):
+        file_id = _dig(transfer, "fileId")
+    contact_id = _dig(ci, "chatInfo", "contact", "contactId")
+    item_id = _dig(chat_item, "meta", "itemId")
+    path = _dig(file, "fileSource", "filePath")
+    size = _dig(file, "fileSize")
+    caption = _dig(chat_item, "content", "msgContent", "text")
+    return FileEvent(
+        type=frame.type,
+        contact_id=str(contact_id) if isinstance(contact_id, int) else None,
+        external_id=str(item_id) if isinstance(item_id, int) else None,
+        file_id=file_id if isinstance(file_id, int) else None,
+        file_path=path if isinstance(path, str) else None,
+        file_name=_dig(file, "fileName"),
+        file_size=size if isinstance(size, int) else None,
+        caption=caption if isinstance(caption, str) and caption else None,
+        sent_at=_parse_ts(_dig(chat_item, "meta", "itemTs")),
+    )
+
+
+def parse_profile(frame: Frame) -> dict[str, Any] | None:
+    """The active user's profile reduced to the keys `/_profile` accepts (None if unreadable)."""
+    profile = _dig(frame.resp, "user", "profile")
+    if not isinstance(profile, dict) or not isinstance(profile.get("displayName"), str):
+        return None
+    return {k: profile[k] for k in PROFILE_KEYS if profile.get(k) is not None}
+
+
+def files_allowed(profile: dict[str, Any]) -> bool:
+    return _dig(profile, "preferences", "files", "allow") == "always"
+
+
+def with_files_on(profile: dict[str, Any]) -> dict[str, Any]:
+    prefs = dict(profile.get("preferences") or {})
+    prefs["files"] = {"allow": "always"}
+    return {**profile, "preferences": prefs}

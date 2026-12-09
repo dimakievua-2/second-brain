@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import queue
 import random
 import threading
 import time
+import uuid
 from collections.abc import Callable
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -21,6 +23,7 @@ BACKOFF_BASE = 1.0
 BACKOFF_CAP = 60.0
 POLL_SECONDS = 1.0
 TICK_SECONDS = 2.0
+OUTBOX_MAX = 100
 
 
 def next_delay(attempt: int, jitter: float = 0.0) -> float:
@@ -37,9 +40,14 @@ class SimplexRunner:
         *,
         wait: Callable[[float], bool] | None = None,
         rand: Callable[[], float] = random.random,
+        inbox_dir: str | None = None,
     ) -> None:
         self._make_transport = make_transport
         self._store = store
+        self._inbox_dir = inbox_dir
+        # Replies from the job thread: (message id, text). Drained by the adapter loop only,
+        # because the WebSocket is not thread-safe. At most once: nothing is persisted.
+        self._outbox: queue.Queue[tuple[uuid.UUID, str]] = queue.Queue(maxsize=OUTBOX_MAX)
         self._stop = threading.Event()
         self._wait = wait or self._stop.wait  # returns True when stop was requested
         self._rand = rand
@@ -61,6 +69,13 @@ class SimplexRunner:
         if not self._connected:
             return "disconnected"
         return "connected" if self._paired else "not_paired"
+
+    def reply(self, message_id: uuid.UUID, text: str) -> None:
+        """Thread-safe: queue a reply for the contact of `message_id` (dropped if full)."""
+        try:
+            self._outbox.put_nowait((message_id, text))
+        except queue.Full:
+            logger.warning("simplex: outbox full, reply dropped")
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self.run, name="simplex-adapter", daemon=True)
@@ -94,7 +109,9 @@ class SimplexRunner:
         transport.connect()
         try:
             client = Client(transport)
-            service = SimplexService(client, self._store)
+            service = SimplexService(
+                client, self._store, inbox_dir=self._inbox_dir, outbox=self._outbox
+            )
             service.start()
             self._connected = True
             self._ready = True
@@ -105,6 +122,10 @@ class SimplexRunner:
                 frame = client.next_event(POLL_SECONDS)
                 if frame is not None:
                     service.handle(frame)
+                try:
+                    service.drain_outbox()
+                except SQLAlchemyError as exc:
+                    logger.warning("simplex: outbox failed (%s)", type(exc).__name__)
                 if time.monotonic() - last_tick >= TICK_SECONDS:
                     last_tick = time.monotonic()
                     try:
