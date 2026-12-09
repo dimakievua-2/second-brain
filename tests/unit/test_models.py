@@ -11,8 +11,13 @@ def test_every_table_has_uuidv7_id():
         "job",
         "channel_message",
         "simplex_pairing",
+        "document",
+        "message_document",
     }
     for table in Base.metadata.tables.values():
+        if table.name == "message_document":  # link table: composite key, no id
+            assert [c.name for c in table.primary_key.columns] == ["message_id", "document_id"]
+            continue
         col = table.c.id
         assert isinstance(col.type, UUID)
         assert col.primary_key
@@ -34,10 +39,18 @@ def test_soft_delete_only_on_user_data():
 def test_new_text_columns_are_text():
     from sqlalchemy import Text
 
-    for name in ("channel_message", "simplex_pairing"):
+    for name in ("channel_message", "simplex_pairing", "document"):
         for col in Base.metadata.tables[name].c:
             if col.type.python_type is str:
                 assert isinstance(col.type, Text), f"{name}.{col.name}"
+
+
+def test_document_columns():
+    cols = Base.metadata.tables["document"].c
+    for name in ("sha256", "storage_key", "size_bytes", "mime", "original_filename", "deleted_at"):
+        assert name in cols
+    assert cols.sha256.unique and cols.storage_key.unique
+    assert "file_name" in Base.metadata.tables["channel_message"].c
 
 
 def test_channel_message_is_append_only():

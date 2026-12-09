@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from secondbrain.db.models import AppUser, ChannelMessage, SimplexPairing
+from secondbrain.modules.jobs.store import enqueue
 
 CHANNEL = "simplex"
 ACTIVE_STATES = ("requested", "invited")
@@ -42,6 +43,16 @@ class Store(Protocol):
         self, user_id: uuid.UUID, external_id: str, text: str | None, received_at: datetime
     ) -> bool: ...
     def insert_out(self, user_id: uuid.UUID, text: str, sent_at: datetime) -> None: ...
+    def insert_file_message(
+        self,
+        user_id: uuid.UUID,
+        external_id: str,
+        caption: str | None,
+        file_name: str | None,
+        received_at: datetime,
+        inbox_name: str,
+    ) -> uuid.UUID | None: ...
+    def contact_for_message(self, message_id: uuid.UUID) -> tuple[uuid.UUID, str] | None: ...
     # owner binding
     def owner_paired(self) -> bool: ...
     def owner_contact_id(self) -> str | None: ...
@@ -130,6 +141,53 @@ class SqlStore:
                     received_at=sent_at,
                 )
             )
+
+    def insert_file_message(
+        self,
+        user_id: uuid.UUID,
+        external_id: str,
+        caption: str | None,
+        file_name: str | None,
+        received_at: datetime,
+        inbox_name: str,
+    ) -> uuid.UUID | None:
+        """Message row and `ingest_file` job in one transaction. None = already stored."""
+        stmt = (
+            pg_insert(ChannelMessage)
+            .values(
+                user_id=user_id,
+                channel=CHANNEL,
+                direction="in",
+                external_id=external_id,
+                text=caption,
+                file_name=file_name,
+                received_at=received_at,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["channel", "external_id"],
+                index_where=ChannelMessage.external_id.is_not(None),
+            )
+            .returning(ChannelMessage.id)
+        )
+        with self._sf.begin() as s:
+            message_id = s.execute(stmt).scalar_one_or_none()
+            if message_id is None:
+                return None
+            enqueue(s, "ingest_file", {"message_id": str(message_id), "inbox_name": inbox_name})
+            return message_id
+
+    def contact_for_message(self, message_id: uuid.UUID) -> tuple[uuid.UUID, str] | None:
+        with self._sf() as s:
+            row = s.execute(
+                select(AppUser.id, AppUser.simplex_contact_id)
+                .join(ChannelMessage, ChannelMessage.user_id == AppUser.id)
+                .where(
+                    ChannelMessage.id == message_id,
+                    AppUser.simplex_contact_id.is_not(None),
+                    AppUser.deleted_at.is_(None),
+                )
+            ).first()
+            return (row[0], row[1]) if row else None
 
     # owner binding
     def owner_paired(self) -> bool:

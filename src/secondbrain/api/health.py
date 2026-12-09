@@ -20,9 +20,13 @@ router = APIRouter()
 def health(
     request: Request, connect: Callable[[], Connection] = Depends(get_connector)
 ) -> JSONResponse:
-    # Status comes from the adapter's in-memory state: no extra DB query, never fails the check.
+    # Component states come from in-memory state: no extra DB query, never fail the check.
     runner = getattr(request.app.state, "simplex_runner", None)
     simplex = "disabled" if runner is None else runner.status
+    jobs_runner = getattr(request.app.state, "job_runner", None)
+    jobs = "disabled" if jobs_runner is None else jobs_runner.status
+    file_store = getattr(request.app.state, "file_store", "disabled")
+    parts = {"simplex": simplex, "jobs": jobs, "file_store": file_store}
     try:
         with connect() as conn:
             conn.execute(text("SET LOCAL statement_timeout = 2000"))
@@ -34,8 +38,6 @@ def health(
         logger.warning("health: db unavailable (%s%s)", type(exc).__name__, detail)
         return JSONResponse(
             status_code=503,
-            content={"status": "degraded", "db": "unavailable", "simplex": simplex},
+            content={"status": "degraded", "db": "unavailable", **parts},
         )
-    return JSONResponse(
-        content={"status": "ok", "db": "ok", "schema": revision, "simplex": simplex}
-    )
+    return JSONResponse(content={"status": "ok", "db": "ok", "schema": revision, **parts})

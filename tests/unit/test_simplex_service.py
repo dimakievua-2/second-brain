@@ -51,9 +51,9 @@ def sent_texts(transport):
         (text_msg("hello"), "Got it ✓"),
         (text_msg("/ping"), "pong"),
         (text_msg("  /PING "), "pong"),
-        ({"type": "image", "text": "", "image": "x"}, "Files come in the next version."),
-        ({"type": "voice", "text": ""}, "Files come in the next version."),
-        ({"type": "unknownFuture"}, "Files come in the next version."),
+        ({"type": "image", "text": "", "image": "x"}, "This file type isn't supported yet."),
+        ({"type": "voice", "text": ""}, "This file type isn't supported yet."),
+        ({"type": "unknownFuture"}, "This file type isn't supported yet."),
     ],
 )
 def test_owner_reply_rules_and_storage(msg, reply):

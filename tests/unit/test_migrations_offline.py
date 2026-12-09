@@ -33,9 +33,16 @@ def test_offline_sql(monkeypatch):
         "CREATE TABLE simplex_pairing",
         "uq_simplex_pairing_kind_active",
         "WHERE state IN ('requested','invited')",
+        "CREATE TABLE document",
+        "CREATE TABLE message_document",
+        "ALTER TABLE channel_message ADD COLUMN file_name TEXT",
+        "uq_document_sha256",
+        "uq_document_storage_key",
+        "ck_document_sha256_hex",
+        "ck_channel_message_file_name_len",
     ):
         assert needle in sql, needle
 
 
 def test_single_head():
-    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0003_simplex_pairing"]
+    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0004_documents"]

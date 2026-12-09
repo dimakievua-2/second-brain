@@ -47,6 +47,26 @@ def snd_item(contact_id: int, item_id: int, text: str) -> dict:
     }
 
 
+def file_msg(caption: str = "") -> dict:
+    return {"type": "file", "text": caption}
+
+
+def with_file(item: dict, file_id: int, name: str, size: int, path: str | None = None) -> dict:
+    """Attach a CIFile to an item (offer: no path yet; complete: filePath set)."""
+    file = {"fileId": file_id, "fileName": name, "fileSize": size}
+    if path is not None:
+        file["fileSource"] = {"filePath": path}
+    item["chatItem"]["file"] = file
+    return item
+
+
+def file_event(
+    resp_type: str, contact_id: int, item_id: int, file_id: int, name: str, size: int, path=None
+) -> str:
+    item = with_file(rcv_item(contact_id, item_id, file_msg()), file_id, name, size, path)
+    return event(resp_type, chatItem=item)
+
+
 def new_items(*items: dict) -> str:
     return event("newChatItems", chatItems=list(items))
 
@@ -129,6 +149,8 @@ class FakeStore:
         self.user_name: str | None = None
         self.in_rows: list[tuple] = []
         self.out_rows: list[tuple] = []
+        self.file_messages: dict[uuid.UUID, dict] = {}
+        self.jobs: list[tuple[str, dict]] = []
         self.pairings: dict[uuid.UUID, PairingRow] = {}
 
     def find_owner(self, contact_id):
@@ -142,6 +164,27 @@ class FakeStore:
 
     def insert_out(self, user_id, text, sent_at):
         self.out_rows.append((user_id, text, sent_at))
+
+    def insert_file_message(
+        self, user_id, external_id, caption, file_name, received_at, inbox_name
+    ):
+        if any(r[1] == external_id for r in self.in_rows):
+            return None
+        self.in_rows.append((user_id, external_id, caption, received_at))
+        message_id = uuid.uuid4()
+        self.file_messages[message_id] = {
+            "user_id": user_id,
+            "caption": caption,
+            "file_name": file_name,
+            "inbox_name": inbox_name,
+        }
+        self.jobs.append(("ingest_file", {"message_id": str(message_id), "inbox_name": inbox_name}))
+        return message_id
+
+    def contact_for_message(self, message_id):
+        if message_id in self.file_messages and self.owner_contact is not None:
+            return self.owner_user, self.owner_contact
+        return None
 
     def owner_paired(self):
         return self.owner_contact is not None
