@@ -59,7 +59,15 @@ def test_ok():
         "simplex": "disabled",
         "jobs": "disabled",
         "file_store": "disabled",
+        "ocr": "missing",
     }
+
+
+def test_ocr_field_follows_state():
+    app = create_app()
+    app.dependency_overrides[get_connector] = lambda: lambda: FakeConn("0005_document_pages")
+    app.state.ocr = "ok"
+    assert TestClient(app).get("/health").json()["ocr"] == "ok"
 
 
 def test_jobs_and_file_store_fields_follow_state():
@@ -128,6 +136,7 @@ def test_degraded(connector, caplog):
         "simplex": "disabled",
         "jobs": "disabled",
         "file_store": "disabled",
+        "ocr": "missing",
     }
     assert SECRET not in r.text
     log = caplog.text

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from secondbrain.modules.documents.keyring import KeyringError
 from secondbrain.modules.documents.repo import DocInfo, MessageInfo, Recorded
-from secondbrain.modules.jobs.store import JobRecord
+from secondbrain.modules.jobs.store import JobRecord, kind_priority
 
 PDF_BYTES = b"%PDF-1.7\nhello document\n%%EOF\n"
 JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 40
@@ -100,13 +100,13 @@ class FakeJobStore:
 
     def claim(self, now):
         due = [
-            (j["run_after"], i)
+            (kind_priority(j["kind"]), j["run_after"], i)
             for i, j in self.jobs.items()
             if j["status"] == "pending" and j["run_after"] <= now
         ]
         if not due:
             return None
-        _, job_id = min(due)
+        job_id = min(due)[2]
         job = self.jobs[job_id]
         job.update(status="running", locked_at=now, attempts=job["attempts"] + 1)
         return JobRecord(job_id, job["kind"], dict(job["payload"]), job["attempts"])
@@ -121,6 +121,15 @@ class FakeJobStore:
 
     def fail(self, job_id, error, now):
         self.jobs[job_id].update(status="failed", locked_at=None, last_error=error)
+
+    def defer(self, job_id, now):
+        job = self.jobs[job_id]
+        job.update(
+            status="pending",
+            locked_at=None,
+            run_after=now,
+            attempts=max(job["attempts"] - 1, 0),
+        )
 
     def recover_stale(self, now, older_than: timedelta):
         n = 0

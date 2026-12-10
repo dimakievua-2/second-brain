@@ -11,10 +11,18 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
-from sqlalchemy import select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from secondbrain.db.models import Job
+
+# Lower runs first; kinds not listed run last. A new file must not wait behind a long OCR job.
+KIND_PRIORITY: dict[str, int] = {"ingest_file": 0, "extract_text": 1}
+UNKNOWN_KIND_PRIORITY = 2
+
+
+def kind_priority(kind: str) -> int:
+    return KIND_PRIORITY.get(kind, UNKNOWN_KIND_PRIORITY)
 
 
 @dataclass(frozen=True)
@@ -30,6 +38,7 @@ class JobStore(Protocol):
     def complete(self, job_id: uuid.UUID, now: datetime) -> None: ...
     def retry(self, job_id: uuid.UUID, run_after: datetime, error: str, now: datetime) -> None: ...
     def fail(self, job_id: uuid.UUID, error: str, now: datetime) -> None: ...
+    def defer(self, job_id: uuid.UUID, now: datetime) -> None: ...
     def recover_stale(self, now: datetime, older_than: timedelta) -> int: ...
 
 
@@ -50,7 +59,11 @@ class SqlJobStore:
             job = s.scalars(
                 select(Job)
                 .where(Job.status == "pending", Job.run_after <= now)
-                .order_by(Job.run_after)
+                .order_by(
+                    case(KIND_PRIORITY, value=Job.kind, else_=UNKNOWN_KIND_PRIORITY),
+                    Job.run_after,
+                    Job.created_at,
+                )
                 .limit(1)
                 .with_for_update(skip_locked=True)
             ).first()
@@ -72,6 +85,17 @@ class SqlJobStore:
 
     def fail(self, job_id: uuid.UUID, error: str, now: datetime) -> None:
         self._set(job_id, now, status="failed", locked_at=None, last_error=error)
+
+    def defer(self, job_id: uuid.UUID, now: datetime) -> None:
+        """Back to pending, due now. Undoes the attempt counted by `claim` (not a failure)."""
+        self._set(
+            job_id,
+            now,
+            status="pending",
+            locked_at=None,
+            run_after=now,
+            attempts=func.greatest(Job.attempts - 1, 0),
+        )
 
     def recover_stale(self, now: datetime, older_than: timedelta) -> int:
         with self._sf.begin() as s:

@@ -12,6 +12,7 @@ def test_every_table_has_uuidv7_id():
         "channel_message",
         "simplex_pairing",
         "document",
+        "document_page",
         "message_document",
     }
     for table in Base.metadata.tables.values():

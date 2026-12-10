@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
-from secondbrain.modules.jobs.registry import JobError, PermanentJobError, Registry
+from secondbrain.modules.jobs.registry import JobContinue, JobError, PermanentJobError, Registry
 from secondbrain.modules.jobs.store import JobRecord, JobStore
 
 logger = logging.getLogger(__name__)
@@ -106,6 +106,10 @@ class JobRunner:
             return
         try:
             kind.handler(job.payload)
+        except JobContinue:
+            self._store.defer(job.id, self._now())
+            logger.info("job %s kind=%s continued", job.id, job.kind)
+            return
         except Exception as exc:  # noqa: BLE001 - class name and fixed reason only
             reason = exc.reason if isinstance(exc, JobError) else "handler failed"
             error = f"{type(exc).__name__}: {reason}"

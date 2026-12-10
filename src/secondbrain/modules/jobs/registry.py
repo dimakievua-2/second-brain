@@ -21,6 +21,13 @@ class PermanentJobError(JobError):
     """A handler failure that retrying cannot fix: the job ends `failed` at once."""
 
 
+class JobContinue(Exception):  # noqa: N818 - a signal, not an error
+    """Raised by a handler that stopped at a safe point and wants to run again.
+
+    Not a failure: no backoff, no `last_error`, attempts net unchanged, no failure hook.
+    """
+
+
 Handler = Callable[[dict[str, Any]], None]
 FinalFailureHook = Callable[[JobRecord], None]  # receives ids only
 

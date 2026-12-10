@@ -40,9 +40,16 @@ def test_offline_sql(monkeypatch):
         "uq_document_storage_key",
         "ck_document_sha256_hex",
         "ck_channel_message_file_name_len",
+        "CREATE TABLE document_page",
+        "GENERATED ALWAYS AS (to_tsvector('simple', text)) STORED",
+        "uq_document_page_document_id",
+        "ck_document_page_note_valid",
+        "ix_document_page_tsv",
+        "gin_trgm_ops",
+        "ix_message_document_document_id",
     ):
         assert needle in sql, needle
 
 
 def test_single_head():
-    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0004_documents"]
+    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0005_document_pages"]

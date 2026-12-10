@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from secondbrain.db.models import ChannelMessage, Document, MessageDocument
+from secondbrain.modules.jobs.store import enqueue
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,8 @@ class SqlDocumentRepo:
                 .returning(Document.id)
             ).scalar_one_or_none()
             doc = s.scalars(select(Document).where(Document.sha256 == sha256)).one()
+            if new_id is not None:  # same transaction: no document without its text job
+                enqueue(s, "extract_text", {"document_id": str(new_id)})
             link_id = s.execute(
                 pg_insert(MessageDocument)
                 .values(message_id=message.id, document_id=doc.id)

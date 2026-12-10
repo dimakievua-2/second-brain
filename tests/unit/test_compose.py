@@ -121,12 +121,35 @@ def test_files_and_backend_secrets_only_on_backend_secrets_read_only():
     assert {"/data/files", "/data/inbox", "/run/sb-secrets"} <= targets
 
 
-def test_backend_gnupg_home_is_a_small_private_tmpfs():
+def test_backend_tmpfs_are_private_and_sized():
     doc = yaml.safe_load(COMPOSE.read_text())
     assert doc["services"]["backend"]["tmpfs"] == [
-        "/run/sb-gnupg:uid=10001,gid=10001,mode=0700,size=16m"
+        "/run/sb-gnupg:uid=10001,gid=10001,mode=0700,size=16m",
+        "/run/sb-work:uid=10001,gid=10001,mode=0700,size=512m",
     ]
-    assert "tmpfs" not in doc["services"]["simplex"]
+    for name, svc in doc["services"].items():
+        assert ("tmpfs" in svc) == (name == "backend"), name
+
+
+def test_work_dir_default_matches_the_tmpfs_target():
+    from secondbrain.config import Settings
+
+    doc = yaml.safe_load(COMPOSE.read_text())
+    targets = [t.split(":", 1)[0] for t in doc["services"]["backend"]["tmpfs"]]
+    assert Settings.model_fields["work_dir"].default in targets
+
+
+def test_dockerfile_installs_the_ocr_tools():
+    text = (DEPLOY.parent / "Dockerfile").read_text()
+    for package in (
+        "poppler-utils",
+        "tesseract-ocr",
+        "tesseract-ocr-deu",
+        "tesseract-ocr-ukr",
+        "tesseract-ocr-eng",
+        "tesseract-ocr-osd",
+    ):
+        assert re.search(rf"\b{package}\b", text), package
 
 
 def test_db_tests_run_without_the_job_runner():

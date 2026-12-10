@@ -26,7 +26,8 @@ def health(
     jobs_runner = getattr(request.app.state, "job_runner", None)
     jobs = "disabled" if jobs_runner is None else jobs_runner.status
     file_store = getattr(request.app.state, "file_store", "disabled")
-    parts = {"simplex": simplex, "jobs": jobs, "file_store": file_store}
+    ocr = getattr(request.app.state, "ocr", "missing")
+    parts = {"simplex": simplex, "jobs": jobs, "file_store": file_store, "ocr": ocr}
     try:
         with connect() as conn:
             conn.execute(text("SET LOCAL statement_timeout = 2000"))
