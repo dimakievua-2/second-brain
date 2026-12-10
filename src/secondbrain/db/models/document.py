@@ -4,11 +4,11 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    REAL,
     BigInteger,
     CheckConstraint,
     Computed,
     DateTime,
-    Float,
     ForeignKey,
     Index,
     Integer,
@@ -69,7 +69,7 @@ class DocumentPage(IdMixin, TimestampMixin, Base):
     page_no: Mapped[int] = mapped_column(Integer, nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
     method: Mapped[str] = mapped_column(Text, nullable=False)
-    confidence: Mapped[float | None] = mapped_column(Float(24), nullable=True)
+    confidence: Mapped[float | None] = mapped_column(REAL, nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     tsv: Mapped[str] = mapped_column(
         TSVECTOR, Computed("to_tsvector('simple', text)", persisted=True)
