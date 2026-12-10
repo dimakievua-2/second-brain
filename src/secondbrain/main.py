@@ -43,7 +43,14 @@ def _start_background(app: FastAPI) -> None:
 
     app.state.ocr = _check_ocr(settings)
 
-    simplex_runner = _build_simplex(settings, factory, files.status == "ok")
+    capture = None
+    if settings.jobs_enabled:  # without the job runner a queued capture would never be read
+        from secondbrain.modules.capture.intake import CaptureIntake
+        from secondbrain.modules.capture.repo import SqlCaptureRepo
+
+        capture = CaptureIntake(SqlCaptureRepo(factory))
+
+    simplex_runner = _build_simplex(settings, factory, files.status == "ok", capture)
     app.state.simplex_runner = simplex_runner
     _start_jobs(app, settings, factory, files, simplex_runner)
     if simplex_runner is not None:
@@ -66,7 +73,7 @@ def _check_ocr(settings: Settings) -> str:
     return state
 
 
-def _build_simplex(settings: Settings, factory, files_ok: bool):  # noqa: ANN001, ANN202
+def _build_simplex(settings: Settings, factory, files_ok: bool, capture=None):  # noqa: ANN001, ANN202
     if not settings.simplex_enabled:
         logger.info("simplex: disabled by setting")
         return None
@@ -81,6 +88,7 @@ def _build_simplex(settings: Settings, factory, files_ok: bool):  # noqa: ANN001
         inbox_dir=settings.inbox_dir if files_ok else None,
         files_dir=settings.simplex_files_dir,
         approve_relays=settings.simplex_approve_relays,
+        capture=capture,
     )
 
 
@@ -88,6 +96,10 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
     if not settings.jobs_enabled:
         logger.info("jobs: disabled by setting")
         return
+    from secondbrain.modules.ai.ollama import OllamaClient
+    from secondbrain.modules.capture.handler import KIND as CAPTURE_KIND
+    from secondbrain.modules.capture.handler import ExtractHandler as CaptureHandler
+    from secondbrain.modules.capture.repo import SqlCaptureRepo
     from secondbrain.modules.documents.extract import KIND as EXTRACT_KIND
     from secondbrain.modules.documents.extract import ExtractHandler, sweep_work_dir
     from secondbrain.modules.documents.inbox import sweep_inbox
@@ -122,7 +134,19 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
         ocr_max_pages=settings.ocr_max_pages,
         slice_seconds=settings.extract_slice_seconds,
     )
-    registry = {KIND: handler.kind(), EXTRACT_KIND: extract.kind()}
+    capture = CaptureHandler(
+        SqlCaptureRepo(factory),
+        OllamaClient(
+            settings.ollama_url,
+            timeout=settings.ollama_timeout_seconds,
+            num_ctx=settings.ollama_num_ctx,
+            keep_alive=settings.ollama_keep_alive,
+        ),
+        settings.ollama_model,
+        reply,
+        settings.app_timezone,
+    )
+    registry = {KIND: handler.kind(), EXTRACT_KIND: extract.kind(), CAPTURE_KIND: capture.kind()}
 
     def housekeeping() -> None:
         sweep_inbox(settings.inbox_dir)

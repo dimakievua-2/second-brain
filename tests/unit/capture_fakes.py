@@ -1,0 +1,195 @@
+"""In-memory fakes for the capture tests. All texts are invented."""
+
+from __future__ import annotations
+
+import uuid
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+from secondbrain.modules.ai.ollama import ChatResult
+from secondbrain.modules.ai.schema import Extraction
+from secondbrain.modules.capture.repo import CaptureRow, Execution
+
+T0 = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)  # a Thursday
+
+
+class FakeRepo:
+    """Same conditional semantics as `SqlCaptureTx`; no rollback (tests don't need it)."""
+
+    def __init__(self) -> None:
+        self.messages: dict[uuid.UUID, dict] = {}
+        self.caps: dict[uuid.UUID, CaptureRow] = {}
+        self.updated: dict[uuid.UUID, datetime] = {}
+        self.order: list[uuid.UUID] = []
+        self.jobs: list[tuple[str, dict]] = []
+        self.runs: list[tuple[uuid.UUID, Execution]] = []
+        self.starts: dict[uuid.UUID, tuple] = {}
+
+    @contextmanager
+    def tx(self):
+        yield FakeTx(self)
+
+    # helpers for tests
+    def status(self, capture_id) -> str:
+        return self.caps[capture_id].status
+
+    def by_status(self, status: str) -> list[CaptureRow]:
+        return [c for c in self.caps.values() if c.status == status]
+
+    def last_capture(self) -> CaptureRow:
+        return self.caps[self.order[-1]]
+
+
+class FakeTx:
+    def __init__(self, repo: FakeRepo) -> None:
+        self.r = repo
+
+    def insert_message(self, user_id, external_id, text, received_at):
+        if any(m["external_id"] == external_id for m in self.r.messages.values()):
+            return None
+        mid = uuid.uuid4()
+        self.r.messages[mid] = {
+            "user_id": user_id,
+            "external_id": external_id,
+            "text": text,
+            "received_at": received_at,
+        }
+        return mid
+
+    def supersede_stale(self, user_id, cutoff, now):
+        n = 0
+        for cid, c in list(self.r.caps.items()):
+            if (
+                c.user_id == user_id
+                and c.status == "awaiting_confirmation"
+                and self.r.updated[cid] < cutoff
+            ):
+                self.r.caps[cid] = replace(c, status="superseded")
+                n += 1
+        return n
+
+    def open_draft(self, user_id):
+        for cid in reversed(self.r.order):
+            c = self.r.caps[cid]
+            if c.user_id == user_id and c.status == "awaiting_confirmation":
+                return c
+        return None
+
+    def has_pending(self, user_id):
+        return any(
+            c.user_id == user_id and c.status in ("received", "extracting")
+            for c in self.r.caps.values()
+        )
+
+    def has_earlier_pending(self, user_id, capture_id):
+        for cid in self.r.order:
+            if cid == capture_id:
+                return False
+            c = self.r.caps[cid]
+            if c.user_id == user_id and c.status in ("received", "extracting"):
+                return True
+        return False
+
+    def add_capture(self, user_id, message_id, status):
+        cid = uuid.uuid4()
+        m = self.r.messages[message_id]
+        self.r.caps[cid] = CaptureRow(
+            cid, user_id, message_id, status, 0, None, None, (), m["text"], m["received_at"]
+        )
+        self.r.updated[cid] = T0
+        self.r.order.append(cid)
+        return cid
+
+    def enqueue_extract(self, capture_id):
+        self.r.jobs.append(("ai_extract", {"capture_id": str(capture_id)}))
+
+    def get(self, capture_id):
+        return self.r.caps.get(capture_id)
+
+    def texts(self, message_ids):
+        return {i: self.r.messages[i]["text"] for i in message_ids if i in self.r.messages}
+
+    def transition(self, capture_id, to, expect, now, *, revision=None):
+        c = self.r.caps[capture_id]
+        if c.status not in expect or (revision is not None and c.revision != revision):
+            return False
+        self.r.caps[capture_id] = replace(c, status=to)
+        self.r.updated[capture_id] = now
+        return True
+
+    def write_draft(
+        self,
+        capture_id,
+        *,
+        expect_status,
+        expect_revision,
+        extraction,
+        starts_at,
+        ends_at,
+        all_day,
+        needs,
+        revision,
+        correction_message_ids,
+        now,
+    ):
+        c = self.r.caps[capture_id]
+        if c.status != expect_status or c.revision != expect_revision:
+            return False
+        self.r.caps[capture_id] = replace(
+            c,
+            status="awaiting_confirmation",
+            extraction=extraction,
+            needs=needs,
+            revision=revision,
+            correction_message_ids=tuple(correction_message_ids),
+        )
+        self.r.starts[capture_id] = (starts_at, ends_at, all_day)
+        self.r.updated[capture_id] = now
+        return True
+
+    def record_execution(self, capture_id, run):
+        self.r.runs.append((capture_id, run))
+
+
+class FakeClient:
+    """Scripted answers: an Extraction dict, or an exception instance to raise."""
+
+    def __init__(self, *answers) -> None:
+        self.answers = list(answers)
+        self.calls: list[list[dict[str, str]]] = []
+        self.hook = None  # called during a model call (to simulate a race)
+
+    def chat_extract(self, model, messages):
+        self.calls.append(messages)
+        if self.hook is not None:
+            self.hook()
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return ChatResult(Extraction.model_validate(answer), True, 1.5, 100, 20)
+
+
+class Replies:
+    def __init__(self) -> None:
+        self.sent: list[tuple[uuid.UUID, str]] = []
+
+    def __call__(self, message_id, text):
+        self.sent.append((message_id, text))
+
+    @property
+    def last(self) -> str:
+        return self.sent[-1][1]
+
+
+def later(minutes: float = 0, days: float = 0) -> datetime:
+    return T0 + timedelta(minutes=minutes, days=days)
+
+
+DENTIST = {
+    "intent": "new_event",
+    "title": "Dentist",
+    "location": "Praxis Weber",
+    "prep_items": ["X-ray"],
+    "when": {"weekday": "tue", "week_offset": 0, "time": "10:00"},
+}

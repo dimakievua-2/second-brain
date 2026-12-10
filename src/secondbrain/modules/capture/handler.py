@@ -1,0 +1,304 @@
+"""The `ai_extract` job: text message -> model -> draft card (or the fixed reply of its intent).
+
+Payload: `{"capture_id": <uuid>}`: an id only. The model only fills the schema; Python resolves the
+date, builds the card, writes the rows and sends the reply (DB first, then the at-most-once reply).
+Logs hold ids, action names and counts, never message text or model output.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from collections.abc import Callable
+from datetime import UTC, date, datetime
+from datetime import time as dtime
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+from secondbrain.modules.ai import prompt
+from secondbrain.modules.ai.ollama import (
+    ChatResult,
+    ExtractionFailed,
+    OllamaError,
+    OllamaTimeout,
+)
+from secondbrain.modules.ai.schema import Extraction
+from secondbrain.modules.ai.when import NeedsQuestion, ResolvedWhen, resolve
+from secondbrain.modules.capture import card, state
+from secondbrain.modules.capture.intake import apply_word, utcnow
+from secondbrain.modules.capture.repo import CaptureRepo, CaptureRow, Execution
+from secondbrain.modules.capture.words import classify_reply
+from secondbrain.modules.jobs.registry import JobContinue, JobError, JobKind, PermanentJobError
+from secondbrain.modules.jobs.store import JobRecord
+
+logger = logging.getLogger(__name__)
+
+KIND = "ai_extract"
+WAIT_SECONDS = 2.0  # pause before a job that waits for an earlier message is tried again
+
+Reply = Callable[[uuid.UUID, str], None]
+
+
+class Extractor(Protocol):
+    def chat_extract(self, model: str, messages: list[dict[str, str]]) -> ChatResult: ...
+
+
+class ExtractHandler:
+    def __init__(
+        self,
+        repo: CaptureRepo,
+        client: Extractor,
+        model: str,
+        reply: Reply,
+        timezone: str = "Europe/Berlin",
+        now: Callable[[], datetime] = utcnow,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._sleep = sleep
+        self._repo = repo
+        self._client = client
+        self._model = model
+        self._reply = reply
+        self._tz = timezone
+        self._now = now
+
+    def kind(self) -> JobKind:
+        return JobKind(self, self.on_final_failure)
+
+    def _say(self, message_id: uuid.UUID, text: str) -> None:
+        try:
+            self._reply(message_id, text)
+        except Exception as exc:  # noqa: BLE001 - at-most-once: a lost reply is not a failed job
+            logger.warning("capture: reply not queued (%s)", type(exc).__name__)
+
+    # ---- the job ---------------------------------------------------------------------------
+
+    def __call__(self, payload: dict[str, Any]) -> None:
+        try:
+            capture_id = uuid.UUID(str(payload["capture_id"]))
+        except (KeyError, ValueError):
+            raise PermanentJobError("bad_payload") from None
+
+        with self._repo.tx() as tx:
+            first = tx.get(capture_id)
+            if first is None:
+                raise PermanentJobError("capture_missing")
+            if first.status not in state.PENDING_STATUSES:
+                return  # an earlier attempt finished this one
+            waiting = tx.has_earlier_pending(first.user_id, capture_id)
+        if waiting:
+            # An earlier message of this user is still being read (e.g. its job is waiting for a
+            # retry). Jobs must apply in message order, so this one waits (no attempt is used).
+            self._sleep(WAIT_SECONDS)
+            raise JobContinue
+
+        with self._repo.tx() as tx:
+            cap = tx.get(capture_id)
+            if cap is None or cap.status not in state.PENDING_STATUSES:
+                return
+            tx.transition(capture_id, state.EXTRACTING, state.PENDING_STATUSES, self._now())
+            draft = tx.open_draft(cap.user_id)
+            word = classify_reply(cap.text)
+            said: str | None = None
+            texts: dict[uuid.UUID, str | None] = {}
+            ids: list[uuid.UUID] = []
+            if draft is not None and word is not None:
+                # A bare yes/no that waited behind earlier work: apply it in order, no model.
+                said = apply_word(tx, draft, word, self._now()) or card.REPLY_CLOSED
+                tx.transition(capture_id, state.IGNORED, (state.EXTRACTING,), self._now())
+                logger.info("capture %s: %s applied to draft %s", capture_id, word, draft.id)
+            elif draft is not None:
+                ids = [draft.message_id, *draft.correction_message_ids]
+                texts = tx.texts(ids)
+        if said is not None:
+            self._say(cap.message_id, said)
+            return
+
+        if draft is not None:
+            original, *corrections = [texts.get(i) or "" for i in ids]
+            messages = prompt.build_correction_messages(
+                original, [*corrections, cap.text or ""], cap.received_at, self._tz
+            )
+        else:
+            messages = prompt.build_messages(cap.text or "", cap.received_at, self._tz)
+        result = self._call(capture_id, messages)
+        action = state.decide(result.extraction.intent, draft is not None)
+
+        replaces = action is state.Action.REPLACE
+        if replaces:
+            # A different event while a draft is open: read the new text alone.
+            result = self._call(
+                capture_id, prompt.build_messages(cap.text or "", cap.received_at, self._tz)
+            )
+            action = state.decide(result.extraction.intent, False)
+            if action is state.Action.NO_DRAFT:  # correction/confirmation without context
+                action = state.Action.NOTED
+        logger.info("capture %s: action=%s", capture_id, action.value)
+
+        reply = self._finish(cap, draft, result.extraction, action)
+        self._say(cap.message_id, reply)
+
+    # ---- model call ------------------------------------------------------------------------
+
+    def _call(self, capture_id: uuid.UUID, messages: list[dict[str, str]]) -> ChatResult:
+        started = time.monotonic()
+        error: str | None = None
+        try:
+            result = self._client.chat_extract(self._model, messages)
+        except ExtractionFailed:
+            error = "invalid_output"
+        except OllamaTimeout:
+            error = "timeout"
+        except OllamaError:
+            error = "unavailable"
+        if error is not None:
+            with self._repo.tx() as tx:
+                tx.record_execution(
+                    capture_id,
+                    Execution(
+                        self._model,
+                        int((time.monotonic() - started) * 1000),
+                        valid_output=False,
+                        first_try_valid=False,
+                        error=error,
+                    ),
+                )
+            # Same input, same seed, temperature 0: a retry would repeat invalid output.
+            if error == "invalid_output":
+                raise PermanentJobError(error)
+            raise JobError(error)
+        with self._repo.tx() as tx:
+            tx.record_execution(
+                capture_id,
+                Execution(
+                    self._model,
+                    int(result.seconds * 1000),
+                    valid_output=True,
+                    first_try_valid=result.first_try_valid,
+                    prompt_tokens=result.prompt_tokens,
+                    eval_tokens=result.eval_tokens,
+                ),
+            )
+        return result
+
+    # ---- result ----------------------------------------------------------------------------
+
+    def _resolve(
+        self, extraction: Extraction, received_at: datetime
+    ) -> tuple[ResolvedWhen | None, str | None]:
+        found = resolve(extraction.when, received_at, self._tz, extraction.duration_min)
+        if isinstance(found, NeedsQuestion):
+            return None, found.reason
+        return found, None
+
+    def _times(
+        self, resolved: ResolvedWhen | None
+    ) -> tuple[datetime | None, datetime | None, bool]:
+        if resolved is None:
+            return None, None, False
+        if resolved.all_day:
+            day = resolved.local_start
+            assert isinstance(day, date) and not isinstance(day, datetime)
+            midnight = datetime.combine(day, dtime.min, tzinfo=ZoneInfo(self._tz))
+            return midnight.astimezone(UTC), None, True
+        return resolved.start_utc, resolved.end_utc, False
+
+    def _finish(
+        self,
+        cap: CaptureRow,
+        draft: CaptureRow | None,
+        extraction: Extraction,
+        action: state.Action,
+    ) -> str:
+        """Write the outcome in one transaction; returns the reply text."""
+        now = self._now()
+        with self._repo.tx() as tx:
+            current = tx.open_draft(cap.user_id)
+            same = (current is None and draft is None) or (
+                current is not None
+                and draft is not None
+                and (current.id, current.revision) == (draft.id, draft.revision)
+            )
+            if not same:
+                tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
+                return card.REPLY_CLOSED
+
+            plain = {
+                state.Action.NO_DRAFT: card.REPLY_NO_DRAFT,
+                state.Action.QUESTION: card.REPLY_QUESTION,
+                state.Action.NOTED: card.REPLY_NOTED,
+            }
+            if action in plain:
+                tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
+                return plain[action]
+
+            resolved, needs = self._resolve(extraction, cap.received_at)
+            starts, ends, all_day = self._times(resolved)
+            data = extraction.model_dump(mode="json")
+
+            if action is state.Action.UPDATE:
+                assert draft is not None
+                ok = tx.write_draft(
+                    draft.id,
+                    expect_status=state.AWAITING,
+                    expect_revision=draft.revision,
+                    extraction=data,
+                    starts_at=starts,
+                    ends_at=ends,
+                    all_day=all_day,
+                    needs=needs,
+                    revision=draft.revision + 1,
+                    correction_message_ids=[*draft.correction_message_ids, cap.message_id],
+                    now=now,
+                )
+                tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
+                if not ok:
+                    return card.REPLY_CLOSED
+                return card.render_card(extraction, resolved, needs, updated=True)
+
+            # CREATE (possibly replacing the open draft)
+            ok = tx.write_draft(
+                cap.id,
+                expect_status=state.EXTRACTING,
+                expect_revision=0,
+                extraction=data,
+                starts_at=starts,
+                ends_at=ends,
+                all_day=all_day,
+                needs=needs,
+                revision=0,
+                correction_message_ids=[],
+                now=now,
+            )
+            if not ok:
+                tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
+                return card.REPLY_CLOSED
+            # The new draft is written first: a failed write must not drop the old draft.
+            dropped = draft is not None and tx.transition(
+                draft.id, state.SUPERSEDED, (state.AWAITING,), now, revision=draft.revision
+            )
+            return card.render_card(
+                extraction,
+                resolved,
+                needs,
+                superseded_title=(draft.extraction or {}).get("title")
+                if dropped and draft
+                else None,
+                was_superseded=dropped,
+            )
+
+    # ---- failure hook ----------------------------------------------------------------------
+
+    def on_final_failure(self, job: JobRecord) -> None:
+        try:
+            capture_id = uuid.UUID(str(job.payload["capture_id"]))
+        except (KeyError, ValueError):
+            return
+        with self._repo.tx() as tx:
+            cap = tx.get(capture_id)
+            if cap is None:
+                return
+            failed = tx.transition(capture_id, state.FAILED, state.PENDING_STATUSES, self._now())
+        if failed:
+            self._say(cap.message_id, card.REPLY_FAILED)

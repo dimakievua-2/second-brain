@@ -46,6 +46,23 @@ def test_request_body():
     assert res.extraction.title == "Zahnarzt"
 
 
+def test_keep_alive_sent_only_when_set():
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return reply(GOOD)
+
+    client(handler).chat_extract("m", MSGS)
+    assert "keep_alive" not in seen[0]
+    for given, sent in (("30m", "30m"), ("-1", -1)):
+        c = OllamaClient(
+            "http://ollama.test", transport=httpx.MockTransport(handler), keep_alive=given
+        )
+        c.chat_extract("m", MSGS)
+        assert seen[-1]["keep_alive"] == sent
+
+
 def test_retry_appends_error_then_succeeds():
     bodies = []
 

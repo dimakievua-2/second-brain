@@ -47,9 +47,11 @@ class Settings(BaseSettings):
     tool_mem_limit_mb: int = 1536
     # Local AI (T-015).
     ollama_url: str = "http://ollama:11434"
-    ollama_model: str = "qwen3:4b-instruct"
+    ollama_model: str = "qwen3.5:4b"
     ollama_timeout_seconds: int = 180
     ollama_num_ctx: int = 4096
+    # How long Ollama keeps the model loaded after a call: "30m", "2h", "90s" or "-1" (forever).
+    ollama_keep_alive: str = "30m"
 
     @field_validator(
         "text_min_chars",
@@ -62,6 +64,13 @@ class Settings(BaseSettings):
     def _positive(cls, value: int) -> int:
         if value < 1:
             raise ValueError("must be at least 1")
+        return value
+
+    @field_validator("ollama_keep_alive")
+    @classmethod
+    def _keep_alive(cls, value: str) -> str:
+        if not re.fullmatch(r"\d+[smh]|-1", value):
+            raise ValueError("must look like 30m, 2h, 90s or -1")
         return value
 
     @field_validator("tool_mem_limit_mb")

@@ -47,9 +47,15 @@ def test_offline_sql(monkeypatch):
         "ix_document_page_tsv",
         "gin_trgm_ops",
         "ix_message_document_document_id",
+        "CREATE TABLE capture",
+        "CREATE TABLE ai_execution",
+        "ck_capture_status_valid",
+        "ix_capture_user_id_status_created_at",
+        "ck_ai_execution_error_valid",
     ):
         assert needle in sql, needle
+    assert "card_message_id" not in sql
 
 
 def test_single_head():
-    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0005_document_pages"]
+    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0006_capture"]

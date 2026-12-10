@@ -14,6 +14,8 @@ def test_every_table_has_uuidv7_id():
         "document",
         "document_page",
         "message_document",
+        "capture",
+        "ai_execution",
     }
     for table in Base.metadata.tables.values():
         if table.name == "message_document":  # link table: composite key, no id

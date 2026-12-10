@@ -13,7 +13,7 @@ from collections.abc import Callable
 from sqlalchemy.exc import SQLAlchemyError
 
 from secondbrain.modules.channels.simplex.client import Client
-from secondbrain.modules.channels.simplex.service import SimplexService
+from secondbrain.modules.channels.simplex.service import CaptureGateway, SimplexService
 from secondbrain.modules.channels.simplex.store import Store
 from secondbrain.modules.channels.simplex.transport import Transport
 
@@ -43,7 +43,9 @@ class SimplexRunner:
         inbox_dir: str | None = None,
         files_dir: str = "/inbox",
         approve_relays: bool = True,
+        capture: CaptureGateway | None = None,
     ) -> None:
+        self._capture = capture
         self._make_transport = make_transport
         self._store = store
         self._inbox_dir = inbox_dir
@@ -120,6 +122,7 @@ class SimplexRunner:
                 files_dir=self._files_dir,
                 approve_relays=self._approve_relays,
                 outbox=self._outbox,
+                capture=self._capture,
             )
             service.start()
             self._connected = True
