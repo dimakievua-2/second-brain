@@ -11,7 +11,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -27,7 +27,7 @@ from secondbrain.modules.ai.schema import Extraction
 from secondbrain.modules.ai.when import NeedsQuestion, ResolvedWhen, resolve
 from secondbrain.modules.capture import card, state
 from secondbrain.modules.capture.intake import apply_word, utcnow
-from secondbrain.modules.capture.repo import CaptureRepo, CaptureRow, Execution
+from secondbrain.modules.capture.repo import CaptureRepo, CaptureRow, Execution, repair_stuck
 from secondbrain.modules.capture.words import classify_reply
 from secondbrain.modules.jobs.registry import JobContinue, JobError, JobKind, PermanentJobError
 from secondbrain.modules.jobs.store import JobRecord
@@ -35,7 +35,7 @@ from secondbrain.modules.jobs.store import JobRecord
 logger = logging.getLogger(__name__)
 
 KIND = "ai_extract"
-WAIT_SECONDS = 2.0  # pause before a job that waits for an earlier message is tried again
+WAIT_AFTER = timedelta(seconds=5)  # a job that waits for an earlier message is tried again later
 
 Reply = Callable[[uuid.UUID, str], None]
 
@@ -53,9 +53,7 @@ class ExtractHandler:
         reply: Reply,
         timezone: str = "Europe/Berlin",
         now: Callable[[], datetime] = utcnow,
-        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        self._sleep = sleep
         self._repo = repo
         self._client = client
         self._model = model
@@ -86,12 +84,14 @@ class ExtractHandler:
                 raise PermanentJobError("capture_missing")
             if first.status not in state.PENDING_STATUSES:
                 return  # an earlier attempt finished this one
+            # An earlier capture whose job is gone would block this one forever: fail it first.
+            repair_stuck(tx, first.user_id, self._now(), before=capture_id)
             waiting = tx.has_earlier_pending(first.user_id, capture_id)
         if waiting:
             # An earlier message of this user is still being read (e.g. its job is waiting for a
-            # retry). Jobs must apply in message order, so this one waits (no attempt is used).
-            self._sleep(WAIT_SECONDS)
-            raise JobContinue
+            # retry). Jobs must apply in message order, so this one waits: the runner runs other
+            # jobs meanwhile and tries this one again later (no attempt is used).
+            raise JobContinue(after=WAIT_AFTER)
 
         with self._repo.tx() as tx:
             cap = tx.get(capture_id)

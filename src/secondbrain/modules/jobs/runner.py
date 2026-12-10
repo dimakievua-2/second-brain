@@ -106,9 +106,12 @@ class JobRunner:
             return
         try:
             kind.handler(job.payload)
-        except JobContinue:
-            self._store.defer(job.id, self._now())
-            logger.info("job %s kind=%s continued", job.id, job.kind)
+        except JobContinue as cont:
+            now = self._now()
+            self._store.defer(job.id, now, now + cont.after)
+            # A delayed continue is a poll (every few seconds): keep it out of the INFO log.
+            level = logging.INFO if cont.after <= timedelta(0) else logging.DEBUG
+            logger.log(level, "job %s kind=%s continued", job.id, job.kind)
             return
         except Exception as exc:  # noqa: BLE001 - class name and fixed reason only
             reason = exc.reason if isinstance(exc, JobError) else "handler failed"

@@ -122,12 +122,12 @@ class FakeJobStore:
     def fail(self, job_id, error, now):
         self.jobs[job_id].update(status="failed", locked_at=None, last_error=error)
 
-    def defer(self, job_id, now):
+    def defer(self, job_id, now, run_after=None):
         job = self.jobs[job_id]
         job.update(
             status="pending",
             locked_at=None,
-            run_after=now,
+            run_after=run_after or now,
             attempts=max(job["attempts"] - 1, 0),
         )
 
