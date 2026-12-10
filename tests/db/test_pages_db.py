@@ -393,6 +393,7 @@ def test_extract_short_native_text_goes_to_ocr(sf, user_id, tmp_path):
         pytest.fail("no slice expected")
     pages = SqlPageRepo(sf)
     assert [(p.page_no, p.method) for p in pages.stored_pages(doc_id)] == [(1, "ocr")]
-    assert "4711" in pages.pages(doc_id)[0][1]
+    # OCR of a short line may split the digits (e.g. "4/711"); compare letters and digits only
+    assert "4711" in "".join(c for c in pages.pages(doc_id)[0][1] if c.isalnum())
     assert (mid, "Text ready ✓ 1 page (1 by OCR)") in replies
     assert list(work.iterdir()) == []
