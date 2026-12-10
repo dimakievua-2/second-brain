@@ -357,3 +357,42 @@ def test_extract_end_to_end_native_pdf_and_ocr_image(sf, user_id, tmp_path):
     assert (ids["pdf"][1], "Text ready ✓ 1 page (0 by OCR)") in replies
     assert (ids["png"][1], "Text ready ✓ 1 page (1 by OCR)") in replies
     assert list(work.iterdir()) == []
+
+
+@pytest.mark.skipif(not REAL, reason="poppler / tesseract not installed")
+def test_extract_short_native_text_goes_to_ocr(sf, user_id, tmp_path):
+    """A PDF whose text layer is below `text_min_chars` (25) is OCRed (T-013 D-B, T-014 D-E)."""
+    work = tmp_path / "work"
+    work.mkdir()
+    store = FileStore(tmp_path / "files", bytes(range(32)), FakeCrypto())
+    replies = []
+    # 8 non-whitespace characters; large type so Tesseract reads it at once
+    short_pdf = make_pdf("Paid 4711", 40)
+    src = tmp_path / "short.bin"
+    src.write_bytes(short_pdf)
+    with open(src, "rb") as fh:
+        sha, size = hash_stream(fh)
+    stored = store.put(src, sha, size)
+    mid = SqlStore(sf).insert_file_message(user_id, "1", None, "f", datetime.now(UTC), "1.part")
+    repo = SqlDocumentRepo(sf)
+    rec = repo.record(repo.get_message(mid), sha, stored.storage_key, size, "application/pdf")
+    doc_id = rec.doc.id
+
+    handler = ExtractHandler(
+        SqlDocumentRepo(sf),
+        SqlPageRepo(sf),
+        store,
+        Tools(1536, "eng"),
+        lambda m, t: replies.append((m, t)),
+        work_dir=work,
+        slice_seconds=100_000,
+    )
+    try:
+        handler({"document_id": str(doc_id), "notify": True})
+    except JobContinue:
+        pytest.fail("no slice expected")
+    pages = SqlPageRepo(sf)
+    assert [(p.page_no, p.method) for p in pages.stored_pages(doc_id)] == [(1, "ocr")]
+    assert "4711" in pages.pages(doc_id)[0][1]
+    assert (mid, "Text ready ✓ 1 page (1 by OCR)") in replies
+    assert list(work.iterdir()) == []
