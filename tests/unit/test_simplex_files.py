@@ -29,7 +29,7 @@ NAME_MARK = "MARKER-FILE-NAME"
 
 
 class Env:
-    def __init__(self, tmp_path, responder=None):
+    def __init__(self, tmp_path, responder=None, files_dir="/inbox"):
         self.inbox = tmp_path / "inbox"
         self.inbox.mkdir()
         self.transport = FakeTransport(responder or default_responder())
@@ -41,6 +41,7 @@ class Env:
             self.store,
             self.clock,
             inbox_dir=self.inbox,
+            files_dir=files_dir,
             outbox=self.outbox,
         )
         self.svc.start()
@@ -67,22 +68,57 @@ def env(tmp_path):
     return Env(tmp_path)
 
 
+def cmd_path(env, n=0):
+    """The absolute CLI-side path in the n-th /freceive command."""
+    return env.receive_cmds()[n].split(" encrypt=off ", 1)[1]
+
+
 def accepted_path(env, n=0):
-    cmd = env.receive_cmds()[n]
-    return cmd.split(" encrypt=off ", 1)[1]
+    """Just the `<uuid>.part` name of that path."""
+    return cmd_path(env, n).rsplit("/", 1)[1]
 
 
 def test_offer_is_accepted_with_our_own_name_in_the_inbox(env):
     env.offer(name="../../etc/passwd")
     assert len(env.receive_cmds()) == 1
     cmd = env.receive_cmds()[0]
-    assert cmd.startswith("/freceive 5 encrypt=off ")
-    path = accepted_path(env)
-    # a bare name: the CLI container resolves it inside its own mount of the inbox
-    assert ib.valid_inbox_name(path)
+    assert cmd.startswith("/freceive 5 encrypt=off /inbox/")
+    path = cmd_path(env)
+    # absolute, as the CLI container sees the inbox; the name is ours
+    assert path.startswith("/inbox/") and ib.valid_inbox_name(path.removeprefix("/inbox/"))
     assert "passwd" not in cmd and "etc" not in cmd
     assert env.store.in_rows == []  # the message row comes at completion
     assert env.sent() == []
+
+
+def test_files_dir_setting_changes_the_command(tmp_path):
+    e = Env(tmp_path, files_dir="/x/in/")
+    e.offer()
+    assert cmd_path(e).startswith("/x/in/") and "//" not in cmd_path(e)
+    name = accepted_path(e)
+    (e.inbox / name).write_bytes(b"%PDF-1.7")
+    e.feed(file_event("rcvFileComplete", 1, 10, 5, "a.pdf", 8, "/x/in/" + name))
+    assert len(e.store.file_messages) == 1
+
+
+def test_completion_under_the_inbox_dir_is_accepted(env):
+    env.offer()
+    name = accepted_path(env)
+    (env.inbox / name).write_bytes(b"%PDF-1.7")
+    env.feed(file_event("rcvFileComplete", 1, 10, 5, "a.pdf", 8, "/inbox/" + name))
+    assert len(env.store.file_messages) == 1
+
+
+@pytest.mark.parametrize("folder", ["/data", "/other", "/inbox/sub", "/"])
+def test_completion_in_another_absolute_dir_is_refused(env, folder):
+    env.offer()
+    name = accepted_path(env)
+    (env.inbox / name).write_bytes(b"%PDF-1.7")
+    env.feed(file_event("rcvFileComplete", 1, 10, 5, "a.pdf", 8, folder.rstrip("/") + "/" + name))
+    assert env.store.file_messages == {}
+    assert env.sent() == ["Couldn't receive the file, please send it again."]
+    assert not (env.inbox / name).exists()  # our pending name is cleaned up
+    assert env.svc._pending == {}
 
 
 def test_offer_twice_is_accepted_once(env):
@@ -155,9 +191,7 @@ def test_completion_reported_under_the_cli_mount_point_is_found_in_our_inbox(env
 
 def test_completion_with_cli_chosen_name_is_renamed(env):
     (env.inbox / "IMG 001.jpg").write_bytes(b"\xff\xd8\xff")
-    env.feed(
-        file_event("rcvFileComplete", 1, 12, 7, "IMG 001.jpg", 3, str(env.inbox / "IMG 001.jpg"))
-    )
+    env.feed(file_event("rcvFileComplete", 1, 12, 7, "IMG 001.jpg", 3, "/inbox/IMG 001.jpg"))
     (row,) = env.store.file_messages.values()
     assert ib.valid_inbox_name(row["inbox_name"])
     assert [p.name for p in env.inbox.iterdir()] == [row["inbox_name"]]
@@ -167,7 +201,7 @@ def test_completion_with_symlink_fails_closed(env, tmp_path):
     target = tmp_path / "secret"
     target.write_bytes(b"s")
     (env.inbox / "l.jpg").symlink_to(target)
-    env.feed(file_event("rcvFileComplete", 1, 12, 7, "l.jpg", 3, str(env.inbox / "l.jpg")))
+    env.feed(file_event("rcvFileComplete", 1, 12, 7, "l.jpg", 3, "/inbox/l.jpg"))
     assert env.store.file_messages == {}
     assert env.sent() == ["Couldn't receive the file, please send it again."]
     assert target.read_bytes() == b"s" and list(env.inbox.iterdir()) == []
@@ -176,6 +210,13 @@ def test_completion_with_symlink_fails_closed(env, tmp_path):
 def test_completion_with_path_outside_inbox_fails_closed(env, tmp_path):
     env.feed(file_event("rcvFileComplete", 1, 12, 7, "x.jpg", 3, str(tmp_path / "x.jpg")))
     assert env.store.file_messages == {}
+    assert env.sent() == ["Couldn't receive the file, please send it again."]
+
+
+@pytest.mark.parametrize("rel", ["../x.jpg", "sub/x.jpg", "missing.jpg"])
+def test_completion_with_relative_path_is_confined_to_the_inbox(env, rel):
+    env.feed(file_event("rcvFileComplete", 1, 12, 7, "x.jpg", 3, rel))
+    assert env.store.file_messages == {}  # nothing named so exists directly in the inbox
     assert env.sent() == ["Couldn't receive the file, please send it again."]
 
 
@@ -188,7 +229,7 @@ def test_completion_without_path_fails_closed(env):
 def test_redelivered_completion_stores_nothing_twice(env):
     for _ in range(2):
         (env.inbox / "a.jpg").write_bytes(b"\xff\xd8\xff")
-        env.feed(file_event("rcvFileComplete", 1, 12, 7, "a.jpg", 3, str(env.inbox / "a.jpg")))
+        env.feed(file_event("rcvFileComplete", 1, 12, 7, "a.jpg", 3, "/inbox/a.jpg"))
     assert len(env.store.file_messages) == 1
     assert (
         list(env.inbox.iterdir())[0].name
@@ -396,6 +437,52 @@ def test_logs_never_hold_caption_or_file_name(env, caplog):
         env.clock.advance(3600)
         env.svc.tick()
     assert MARK not in caplog.text and NAME_MARK not in caplog.text
+
+
+def test_file_flow_is_logged_at_info_by_ids_only(env, caplog):
+    with caplog.at_level(logging.INFO):
+        env.offer(caption=MARK, name=NAME_MARK + ".pdf")
+        name = accepted_path(env)
+        (env.inbox / name).write_bytes(b"%PDF-1.7")
+        msg = with_file(rcv_item(1, 10, file_msg(MARK)), 5, NAME_MARK + ".pdf", 8, "/inbox/" + name)
+        env.feed(event("rcvFileComplete", chatItem=msg))
+    text = "\n".join(r.getMessage() for r in caplog.records if r.levelno == logging.INFO)
+    assert "file offer accepted file=5" in text
+    assert "file event rcvFileComplete file=5" in text
+    assert "file stored file=5 message=" in text
+    assert MARK not in caplog.text and NAME_MARK not in caplog.text and name not in caplog.text
+
+
+def test_refused_completion_logs_reason_code_only(env, caplog):
+    env.offer()
+    with caplog.at_level(logging.INFO):
+        env.feed(file_event("rcvFileComplete", 1, 10, 5, "a.pdf", 8, "/data/x.part"))
+    assert "wrong_dir" in caplog.text and "/data" not in caplog.text
+
+
+def test_timeout_is_logged(env, caplog):
+    env.offer()
+    env.clock.advance(11 * 60)
+    with caplog.at_level(logging.INFO):
+        env.svc.tick()
+    assert "file 5 timed out" in caplog.text
+
+
+def test_ignored_event_type_is_logged_once_per_type_at_info(env, caplog):
+    def info_ignored():
+        return [
+            r
+            for r in caplog.records
+            if r.levelno == logging.INFO and "ignored event type" in r.getMessage()
+        ]
+
+    with caplog.at_level(logging.DEBUG):
+        env.feed(event("somethingNew"))
+        env.feed(event("somethingNew"))
+        assert len(info_ignored()) == 1
+        env.feed(event("otherNew"))
+        assert len(info_ignored()) == 2
+    assert "somethingNew" in info_ignored()[0].getMessage()
 
 
 def test_timedelta_constant():

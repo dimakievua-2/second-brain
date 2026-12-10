@@ -42,3 +42,6 @@ private
 CLAUDE.md
 CLAUDE.local.md
 .claude
+
+# Agent run output (never pushed)
+.sb-out/

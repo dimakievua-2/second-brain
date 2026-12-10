@@ -32,6 +32,18 @@ def test_special_characters_are_quoted(clean_env):
     assert s.database_url().password == "p@ss/w:rd#?"
 
 
+def test_simplex_files_dir_default_and_override(clean_env):
+    base = {"postgres_db": "d", "postgres_user": "u", "postgres_password": "p"}
+    assert Settings(**base).simplex_files_dir == "/inbox"
+    assert Settings(**base, simplex_files_dir="/x/in").simplex_files_dir == "/x/in"
+
+
+@pytest.mark.parametrize("bad", ["", "inbox", "./in", "/a b"])
+def test_simplex_files_dir_must_be_absolute(bad):
+    with pytest.raises(ValueError):
+        Settings(postgres_db="d", postgres_user="u", postgres_password="p", simplex_files_dir=bad)
+
+
 def test_missing_variable_names_only(clean_env):
     clean_env.setenv("POSTGRES_DB", "db1")
     clean_env.setenv("POSTGRES_USER", "very-secret-user")

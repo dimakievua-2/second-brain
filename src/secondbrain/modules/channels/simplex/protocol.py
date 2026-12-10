@@ -8,6 +8,7 @@ fields are ignored. Nothing here logs; callers log type names only, never conten
 from __future__ import annotations
 
 import json
+import posixpath
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
@@ -75,8 +76,13 @@ def cmd_update_profile(user_id: int, profile: dict[str, Any]) -> str:
     return f"/_profile {int(user_id)} {json.dumps(profile, ensure_ascii=False)}"
 
 
+def cli_inbox_path(files_dir: str, name: str) -> str:
+    """Absolute path of `name` in the inbox as the CLI container sees it."""
+    return posixpath.join(files_dir, name)
+
+
 def cmd_receive_file(file_id: int | str, path: str) -> str:
-    """Accept a file offer and write it to `path` (our own `<uuid>.part` name), unencrypted."""
+    """Accept a file offer and write it to `path` (absolute, CLI-side, our `<uuid>.part`)."""
     return f"/freceive {int(file_id)} encrypt=off {path}"
 
 

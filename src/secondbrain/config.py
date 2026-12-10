@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -28,10 +28,21 @@ class Settings(BaseSettings):
     file_store_enabled: bool = True
     files_dir: str = "/data/files"
     inbox_dir: str = "/data/inbox"
+    # The inbox as the SimpleX CLI container sees it. Must match its compose mount target and the
+    # CLI's --files-folder; received files are requested with an absolute path below it.
+    simplex_files_dir: str = "/inbox"
     secrets_dir: str = "/run/sb-secrets"
     gpg_tmp_dir: str = "/run/sb-gnupg"
     # Optional: 40-hex fingerprint of the encryption subkey. Empty = the single one in the keyring.
     file_gpg_recipient: str = ""
+
+    @field_validator("simplex_files_dir")
+    @classmethod
+    def _files_dir_absolute(cls, value: str) -> str:
+        # A relative path would resolve against the CLI's working directory (the T-009 bug).
+        if not value.startswith("/") or any(c.isspace() or c == "\x00" for c in value):
+            raise ValueError("must be an absolute path without whitespace")
+        return value
 
     def database_url(self, database: str | None = None) -> URL:
         """SQLAlchemy URL; the password is quoted by SQLAlchemy, never concatenated."""
