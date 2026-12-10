@@ -50,6 +50,50 @@ def test_simplex_files_dir_must_be_absolute(bad):
         Settings(postgres_db="d", postgres_user="u", postgres_password="p", simplex_files_dir=bad)
 
 
+BASE = {"postgres_db": "d", "postgres_user": "u", "postgres_password": "p"}
+
+
+def test_extraction_defaults(clean_env):
+    s = Settings(**BASE)
+    assert (s.text_min_chars, s.ocr_max_pages, s.ocr_langs) == (25, 30, "deu+ukr+eng")
+    assert (s.work_dir, s.extract_slice_seconds, s.tool_mem_limit_mb) == ("/run/sb-work", 60, 1536)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"text_min_chars": 0},
+        {"ocr_max_pages": 0},
+        {"extract_slice_seconds": 0},
+        {"tool_mem_limit_mb": 255},
+        {"ocr_langs": ""},
+        {"ocr_langs": "deu+"},
+        {"ocr_langs": "deu ukr"},
+        {"ocr_langs": "deu;rm"},
+        {"ocr_langs": "DEU"},
+        {"work_dir": "relative/dir"},
+        {"work_dir": "/a b"},
+        {"work_dir": ""},
+    ],
+)
+def test_extraction_settings_are_validated(override):
+    with pytest.raises(ValueError):
+        Settings(**BASE, **override)
+
+
+def test_extraction_settings_accept_valid_overrides(clean_env):
+    s = Settings(
+        **BASE, ocr_langs="eng", tool_mem_limit_mb=256, work_dir="/tmp/w", text_min_chars=1
+    )
+    assert (s.ocr_langs, s.tool_mem_limit_mb, s.work_dir, s.text_min_chars) == (
+        "eng",
+        256,
+        "/tmp/w",
+        1,
+    )
+    assert Settings(**BASE, ocr_langs="chi_sim+eng").ocr_langs == "chi_sim+eng"
+
+
 def test_missing_variable_names_only(clean_env):
     clean_env.setenv("POSTGRES_DB", "db1")
     clean_env.setenv("POSTGRES_USER", "very-secret-user")

@@ -2,6 +2,8 @@
 
 `python -m secondbrain.cli simplex-pair [--name NAME] [--replace] [--stranger-test]`.
 `python -m secondbrain.cli doc-verify (--all | <document id>)`: prints ok/refused with id and size.
+`doc-extract (--pending | --retry-failed)`, `doc-search "<query>"` (ids only),
+`doc-text <id> [--page N]`.
 
 The pairing link is printed to the terminal only (with a QR code). It is never logged.
 """
@@ -20,6 +22,7 @@ from typing import TextIO
 import segno
 
 from secondbrain.modules.channels.simplex.store import PairingInProgress, Store
+from secondbrain.modules.documents.pages import PageRepo
 from secondbrain.modules.documents.repo import DocumentRepo
 from secondbrain.modules.documents.service import VerifyResult, verify_documents
 from secondbrain.modules.documents.store import FileStore
@@ -146,9 +149,64 @@ def _verify_from_settings(document_id: uuid.UUID | None) -> int:
         keyring.close()
 
 
+def doc_extract(pages: PageRepo, *, retry_failed: bool, out: TextIO) -> int:
+    """Queue `extract_text` (no reply) for pending, or with retry for failed, documents."""
+    ids = pages.failed_ids() if retry_failed else pages.pending_ids()
+    queued = 0
+    for document_id in ids:
+        if retry_failed:  # nothing is deleted: failed OCR pages are marked, stored pages stay
+            pages.mark_retry(document_id)
+        if pages.has_open_extract_job(document_id):
+            continue
+        pages.enqueue_extract(document_id, notify=False)
+        queued += 1
+    print(f"{queued} queued", file=out)
+    return 0
+
+
+def doc_search(pages: PageRepo, query: str, *, out: TextIO) -> int:
+    """Ids, page numbers, method and rank only: never the text."""
+    hits = pages.search(query)
+    for hit in hits:
+        print(f"{hit.document_id} {hit.page_no} {hit.method} {hit.rank:.3f}", file=out)
+    print(f"{len(hits)} match(es)", file=out)
+    return 0
+
+
+def doc_text(pages: PageRepo, document_id: uuid.UUID, page: int | None, *, out: TextIO) -> int:
+    """The owner's own text to the terminal. Never logged."""
+    rows = pages.pages(document_id, page)
+    if not rows:
+        print("no text stored for this document/page", file=sys.stderr)
+        return 1
+    for page_no, text in rows:
+        if page is None and len(rows) > 1:
+            print(f"--- page {page_no} ---", file=out)
+        print(text, file=out)
+    return 0
+
+
+def _page_repo():  # noqa: ANN202
+    from sqlalchemy.orm import sessionmaker
+
+    from secondbrain.db.session import get_engine
+    from secondbrain.modules.documents.pages import SqlPageRepo
+
+    return SqlPageRepo(sessionmaker(get_engine(), expire_on_commit=False))
+
+
 def main(argv: Sequence[str] | None = None, store: Store | None = None) -> int:
     parser = argparse.ArgumentParser(prog="secondbrain.cli")
     sub = parser.add_subparsers(dest="command", required=True)
+    extract = sub.add_parser("doc-extract", help="queue text extraction for stored documents")
+    mode = extract.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--pending", action="store_true", help="documents with text_status pending")
+    mode.add_argument("--retry-failed", action="store_true", help="redo documents that failed")
+    search = sub.add_parser("doc-search", help="find pages by words (ids only)")
+    search.add_argument("query")
+    show = sub.add_parser("doc-text", help="print the stored text of a document")
+    show.add_argument("document_id", type=uuid.UUID)
+    show.add_argument("--page", type=int, help="one page only")
     verify = sub.add_parser("doc-verify", help="decrypt stored files and check their hashes")
     verify.add_argument("--all", action="store_true", help="check every document")
     verify.add_argument("document_id", nargs="?", type=uuid.UUID, help="check one document")
@@ -157,6 +215,14 @@ def main(argv: Sequence[str] | None = None, store: Store | None = None) -> int:
     pair.add_argument("--replace", action="store_true", help="replace an existing owner contact")
     pair.add_argument("--stranger-test", action="store_true", help="unbound test link (D-D check)")
     args = parser.parse_args(argv)
+    if args.command == "doc-extract":
+        return doc_extract(_page_repo(), retry_failed=args.retry_failed, out=sys.stdout)
+    if args.command == "doc-search":
+        return doc_search(_page_repo(), args.query, out=sys.stdout)
+    if args.command == "doc-text":
+        if args.page is not None and args.page < 1:
+            parser.error("--page must be at least 1")
+        return doc_text(_page_repo(), args.document_id, args.page, out=sys.stdout)
     if args.command == "doc-verify":
         if args.all == (args.document_id is not None):
             parser.error("doc-verify needs exactly one of --all or a document id")

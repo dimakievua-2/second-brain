@@ -3,8 +3,20 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Text, text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    Computed,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from secondbrain.db.base import Base, IdMixin, TimestampMixin
@@ -42,10 +54,55 @@ class Document(IdMixin, TimestampMixin, Base):
     )
 
 
+PAGE_METHODS = ("native", "ocr")
+PAGE_NOTES = ("ocr_failed", "ocr_skipped_limit", "ocr_retry")
+
+
+class DocumentPage(IdMixin, TimestampMixin, Base):
+    """The text of one page (or one photo). `note` is a reason code, never text."""
+
+    __tablename__ = "document_page"
+
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document.id"), nullable=False
+    )
+    page_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    method: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float | None] = mapped_column(Float(24), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tsv: Mapped[str] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('simple', text)", persisted=True)
+    )
+
+    __table_args__ = (
+        UniqueConstraint("document_id", "page_no"),
+        CheckConstraint("page_no >= 1", name="page_no_positive"),
+        CheckConstraint("method IN ('native','ocr')", name="method_valid"),
+        CheckConstraint(
+            "confidence IS NULL OR (confidence >= 0 AND confidence <= 100)",
+            name="confidence_range",
+        ),
+        CheckConstraint("method = 'ocr' OR confidence IS NULL", name="confidence_ocr_only"),
+        CheckConstraint(
+            "note IS NULL OR note IN ('ocr_failed','ocr_skipped_limit','ocr_retry')",
+            name="note_valid",
+        ),
+        Index("ix_document_page_tsv", "tsv", postgresql_using="gin"),
+        Index(
+            "ix_document_page_text_trgm",
+            "text",
+            postgresql_using="gin",
+            postgresql_ops={"text": "gin_trgm_ops"},
+        ),
+    )
+
+
 class MessageDocument(Base):
     """Link between an incoming message and the document it carried (many messages, one file)."""
 
     __tablename__ = "message_document"
+    __table_args__ = (Index("ix_message_document_document_id", "document_id"),)
 
     message_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("channel_message.id"), primary_key=True

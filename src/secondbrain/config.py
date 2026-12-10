@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 
 from pydantic import SecretStr, ValidationError, field_validator
@@ -37,6 +38,41 @@ class Settings(BaseSettings):
     gpg_tmp_dir: str = "/run/sb-gnupg"
     # Optional: 40-hex fingerprint of the encryption subkey. Empty = the single one in the keyring.
     file_gpg_recipient: str = ""
+    # Text extraction (T-010). Plaintext only ever goes to the tmpfs at `work_dir`.
+    text_min_chars: int = 25
+    ocr_max_pages: int = 30
+    ocr_langs: str = "deu+ukr+eng"
+    work_dir: str = "/run/sb-work"
+    extract_slice_seconds: int = 60
+    tool_mem_limit_mb: int = 1536
+
+    @field_validator("text_min_chars", "ocr_max_pages", "extract_slice_seconds")
+    @classmethod
+    def _positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("must be at least 1")
+        return value
+
+    @field_validator("tool_mem_limit_mb")
+    @classmethod
+    def _mem_limit(cls, value: int) -> int:
+        if value < 256:
+            raise ValueError("must be at least 256")
+        return value
+
+    @field_validator("ocr_langs")
+    @classmethod
+    def _langs(cls, value: str) -> str:
+        if not re.fullmatch(r"[a-z_]+(\+[a-z_]+)*", value):
+            raise ValueError("must look like deu+ukr+eng")
+        return value
+
+    @field_validator("work_dir")
+    @classmethod
+    def _work_dir_absolute(cls, value: str) -> str:
+        if not value.startswith("/") or any(c.isspace() or c == "\x00" for c in value):
+            raise ValueError("must be an absolute path without whitespace")
+        return value
 
     @field_validator("simplex_files_dir")
     @classmethod

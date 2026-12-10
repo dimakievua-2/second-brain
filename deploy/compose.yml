@@ -63,8 +63,11 @@ services:
     # Group 10010 lets the backend read (and delete) files the SimpleX container drops in the inbox.
     group_add: ["10010"]
     # Writable gpg home in RAM only: the key material is copied here from the read-only mount.
+    # /run/sb-work: plaintext of the document being read (PDF, page images) for OCR; in RAM only,
+    # one subdir per job, removed afterwards.
     tmpfs:
       - /run/sb-gnupg:uid=10001,gid=10001,mode=0700,size=16m
+      - /run/sb-work:uid=10001,gid=10001,mode=0700,size=512m
     volumes:
       - type: bind
         source: ${DATA_ROOT:-/srv/secondbrain}/files

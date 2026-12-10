@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 
@@ -40,11 +41,29 @@ def _start_background(app: FastAPI) -> None:
     app.state.file_runtime = files
     app.state.file_store = files.status
 
+    app.state.ocr = _check_ocr(settings)
+
     simplex_runner = _build_simplex(settings, factory, files.status == "ok")
     app.state.simplex_runner = simplex_runner
     _start_jobs(app, settings, factory, files, simplex_runner)
     if simplex_runner is not None:
         simplex_runner.start()
+
+
+def _check_ocr(settings: Settings) -> str:
+    """Once at start: Tesseract with deu/ukr/eng/osd and pdftoppm are usable, else 'missing'."""
+    import tempfile
+
+    from secondbrain.modules.documents.tools import check_ocr_tools
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:  # a scratch cwd; nothing is written there
+            state = check_ocr_tools(settings.tool_mem_limit_mb, Path(tmp))
+    except Exception as exc:  # noqa: BLE001 - class name only
+        logger.warning("ocr: check failed (%s)", type(exc).__name__)
+        return "missing"
+    logger.info("ocr: %s", state)
+    return state
 
 
 def _build_simplex(settings: Settings, factory, files_ok: bool):  # noqa: ANN001, ANN202
@@ -69,9 +88,13 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
     if not settings.jobs_enabled:
         logger.info("jobs: disabled by setting")
         return
+    from secondbrain.modules.documents.extract import KIND as EXTRACT_KIND
+    from secondbrain.modules.documents.extract import ExtractHandler, sweep_work_dir
     from secondbrain.modules.documents.inbox import sweep_inbox
     from secondbrain.modules.documents.ingest import KIND, IngestHandler
+    from secondbrain.modules.documents.pages import SqlPageRepo
     from secondbrain.modules.documents.repo import SqlDocumentRepo
+    from secondbrain.modules.documents.tools import Tools
     from secondbrain.modules.jobs.runner import JobRunner
     from secondbrain.modules.jobs.store import SqlJobStore
 
@@ -88,12 +111,24 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
         reply,
         settings.app_timezone,
     )
-    registry = {KIND: handler.kind()}
-    runner = JobRunner(
-        SqlJobStore(factory),
-        registry,
-        on_start=lambda: sweep_inbox(settings.inbox_dir),
+    extract = ExtractHandler(
+        SqlDocumentRepo(factory),
+        SqlPageRepo(factory),
+        files.store if files.status == "ok" else None,
+        Tools(settings.tool_mem_limit_mb, settings.ocr_langs),
+        reply,
+        work_dir=settings.work_dir,
+        text_min_chars=settings.text_min_chars,
+        ocr_max_pages=settings.ocr_max_pages,
+        slice_seconds=settings.extract_slice_seconds,
     )
+    registry = {KIND: handler.kind(), EXTRACT_KIND: extract.kind()}
+
+    def housekeeping() -> None:
+        sweep_inbox(settings.inbox_dir)
+        sweep_work_dir(settings.work_dir)
+
+    runner = JobRunner(SqlJobStore(factory), registry, on_start=housekeeping)
     app.state.job_runner = runner
     runner.start()
 
@@ -104,6 +139,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.job_runner = None
     app.state.file_runtime = None
     app.state.file_store = "disabled"
+    app.state.ocr = "missing"
     _start_background(app)
     try:
         yield
