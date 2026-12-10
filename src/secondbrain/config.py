@@ -45,8 +45,19 @@ class Settings(BaseSettings):
     work_dir: str = "/run/sb-work"
     extract_slice_seconds: int = 60
     tool_mem_limit_mb: int = 1536
+    # Local AI (T-015).
+    ollama_url: str = "http://ollama:11434"
+    ollama_model: str = "qwen3:4b-instruct"
+    ollama_timeout_seconds: int = 180
+    ollama_num_ctx: int = 4096
 
-    @field_validator("text_min_chars", "ocr_max_pages", "extract_slice_seconds")
+    @field_validator(
+        "text_min_chars",
+        "ocr_max_pages",
+        "extract_slice_seconds",
+        "ollama_timeout_seconds",
+        "ollama_num_ctx",
+    )
     @classmethod
     def _positive(cls, value: int) -> int:
         if value < 1:

@@ -4,6 +4,7 @@
 `python -m secondbrain.cli doc-verify (--all | <document id>)`: prints ok/refused with id and size.
 `doc-extract (--pending | --retry-failed)`, `doc-search "<query>"` (ids only),
 `doc-text <id> [--page N]`.
+`ai-bench --models a,b [--repeat N] [--show-failures] < messages.jsonl`: compares local models.
 
 The pairing link is printed to the terminal only (with a QR code). It is never logged.
 """
@@ -21,6 +22,7 @@ from typing import TextIO
 
 import segno
 
+from secondbrain.modules.ai.ollama import OllamaClient
 from secondbrain.modules.channels.simplex.store import PairingInProgress, Store
 from secondbrain.modules.documents.pages import PageRepo
 from secondbrain.modules.documents.repo import DocumentRepo
@@ -195,7 +197,53 @@ def _page_repo():  # noqa: ANN202
     return SqlPageRepo(sessionmaker(get_engine(), expire_on_commit=False))
 
 
-def main(argv: Sequence[str] | None = None, store: Store | None = None) -> int:
+def ai_bench(
+    client: OllamaClient,
+    source: str,
+    models: list[str],
+    *,
+    repeat: int,
+    show_failures: bool,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    """Compare local models on a private test set. Report has ids and numbers only. Exit 0 even
+    when models score badly; 2 on a bad test set or an unreachable Ollama."""
+    from secondbrain.modules.ai import bench
+    from secondbrain.modules.ai.ollama import OllamaUnavailable
+
+    try:
+        cases = bench.parse_cases(source)
+        reports = bench.run_bench(
+            client, cases, models, repeat=repeat, show_failures=show_failures, progress=err
+        )
+    except bench.BenchInputError as exc:
+        print(f"test set rejected: {exc}", file=err)
+        return 2
+    except OllamaUnavailable as exc:
+        print(f"ollama not usable: {exc}", file=err)
+        return 2
+    finally:
+        client.close()
+    print(bench.render_report(reports, len(cases), repeat), file=out)
+    if show_failures:
+        print(bench.render_failures(reports), file=err)
+    return 0
+
+
+def _ollama_client() -> OllamaClient:
+    from secondbrain.config import load_settings
+
+    s = load_settings()
+    return OllamaClient(s.ollama_url, timeout=s.ollama_timeout_seconds, num_ctx=s.ollama_num_ctx)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    store: Store | None = None,
+    ai_client: OllamaClient | None = None,
+    stdin: TextIO | None = None,
+) -> int:
     parser = argparse.ArgumentParser(prog="secondbrain.cli")
     sub = parser.add_subparsers(dest="command", required=True)
     extract = sub.add_parser("doc-extract", help="queue text extraction for stored documents")
@@ -214,7 +262,30 @@ def main(argv: Sequence[str] | None = None, store: Store | None = None) -> int:
     pair.add_argument("--name", help="display name for a newly created owner")
     pair.add_argument("--replace", action="store_true", help="replace an existing owner contact")
     pair.add_argument("--stranger-test", action="store_true", help="unbound test link (D-D check)")
+    bench = sub.add_parser("ai-bench", help="compare local models on a test set read from stdin")
+    bench.add_argument("--models", required=True, help="comma-separated Ollama tags")
+    bench.add_argument("--repeat", type=int, default=1, help="runs of the whole set (default 1)")
+    bench.add_argument(
+        "--show-failures",
+        action="store_true",
+        help="print model output of failed items to stderr (private, don't paste)",
+    )
     args = parser.parse_args(argv)
+    if args.command == "ai-bench":
+        models = [m.strip() for m in args.models.split(",") if m.strip()]
+        if not models:
+            parser.error("--models needs at least one tag")
+        if args.repeat < 1:
+            parser.error("--repeat must be at least 1")
+        return ai_bench(
+            ai_client or _ollama_client(),
+            (stdin or sys.stdin).read(),
+            models,
+            repeat=args.repeat,
+            show_failures=args.show_failures,
+            out=sys.stdout,
+            err=sys.stderr,
+        )
     if args.command == "doc-extract":
         return doc_extract(_page_repo(), retry_failed=args.retry_failed, out=sys.stdout)
     if args.command == "doc-search":

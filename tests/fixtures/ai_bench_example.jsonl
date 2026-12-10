@@ -1,0 +1,3 @@
+{"id": "e01", "lang": "de", "now": "2026-12-10T12:00:00+01:00", "text": "Zahnarzt am 14. Januar um 9:30, Versicherungskarte mitbringen", "expect": {"intent": "new_event", "title_any": ["zahnarzt"], "start": "2027-01-14T09:30", "end": "2027-01-14T10:30", "prep_any": ["karte"]}}
+{"id": "e02", "lang": "uk", "now": "2026-12-10T12:00:00+01:00", "text": "Зустріч з вчителем наступного вівторка о 16:00 у школі", "expect": {"intent": "new_event", "title_any": ["зустріч"], "start": "2026-12-15T16:00", "location_any": ["школ"]}}
+{"id": "e03", "lang": "en", "now": "2026-12-10T12:00:00+01:00", "text": "Remember to buy bread", "expect": {"intent": "other", "start": null}}
