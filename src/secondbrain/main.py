@@ -61,6 +61,7 @@ def _build_simplex(settings: Settings, factory, files_ok: bool):  # noqa: ANN001
         SqlStore(factory),
         inbox_dir=settings.inbox_dir if files_ok else None,
         files_dir=settings.simplex_files_dir,
+        approve_relays=settings.simplex_approve_relays,
     )
 
 

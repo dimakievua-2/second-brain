@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
@@ -81,9 +82,13 @@ def cli_inbox_path(files_dir: str, name: str) -> str:
     return posixpath.join(files_dir, name)
 
 
-def cmd_receive_file(file_id: int | str, path: str) -> str:
-    """Accept a file offer and write it to `path` (absolute, CLI-side, our `<uuid>.part`)."""
-    return f"/freceive {int(file_id)} encrypt=off {path}"
+def cmd_receive_file(file_id: int | str, path: str, *, approved_relays: bool = True) -> str:
+    """Accept a file offer and write it to `path` (absolute, CLI-side, our `<uuid>.part`).
+
+    Option order matters to the CLI parser: approved_relays, encrypt, then the path.
+    """
+    relays = "approved_relays=on " if approved_relays else ""
+    return f"/freceive {int(file_id)} {relays}encrypt=off {path}"
 
 
 def cmd_cancel_file(file_id: int | str) -> str:
@@ -353,6 +358,38 @@ def parse_file_event(frame: Frame) -> FileEvent:
         file_size=size if isinstance(size, int) else None,
         caption=caption if isinstance(caption, str) and caption else None,
         sent_at=_parse_ts(_dig(chat_item, "meta", "itemTs")),
+    )
+
+
+# Events of a running file transfer that need no action (debug log only).
+FILE_PROGRESS_EVENT_TYPES = frozenset(
+    {
+        "rcvFileDescrReady",
+        "rcvFileStart",
+        "rcvFileProgressXFTP",
+        "rcvFileAccepted",
+        "chatItemUpdated",
+        "chatItemsStatusesUpdated",
+        "chatItemsDeleted",
+    }
+)
+
+_ERROR_TYPE_RE = re.compile(r"[A-Za-z0-9]{1,40}")
+
+
+@dataclass(frozen=True)
+class ChatErrorInfo:
+    error_type: str | None  # type name only; None = missing or not a short plain name
+    file_id: int | None
+
+
+def parse_chat_error(frame: Frame) -> ChatErrorInfo:
+    """Reads `errorType.type` and `errorType.fileId` only; no other field is ever looked at."""
+    typ = _dig(frame.resp, "chatError", "errorType", "type")
+    file_id = _dig(frame.resp, "chatError", "errorType", "fileId")
+    return ChatErrorInfo(
+        error_type=typ if isinstance(typ, str) and _ERROR_TYPE_RE.fullmatch(typ) else None,
+        file_id=file_id if isinstance(file_id, int) and not isinstance(file_id, bool) else None,
     )
 
 

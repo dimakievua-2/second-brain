@@ -42,11 +42,13 @@ class SimplexRunner:
         rand: Callable[[], float] = random.random,
         inbox_dir: str | None = None,
         files_dir: str = "/inbox",
+        approve_relays: bool = True,
     ) -> None:
         self._make_transport = make_transport
         self._store = store
         self._inbox_dir = inbox_dir
         self._files_dir = files_dir
+        self._approve_relays = approve_relays
         # Replies from the job thread: (message id, text). Drained by the adapter loop only,
         # because the WebSocket is not thread-safe. At most once: nothing is persisted.
         self._outbox: queue.Queue[tuple[uuid.UUID, str]] = queue.Queue(maxsize=OUTBOX_MAX)
@@ -116,6 +118,7 @@ class SimplexRunner:
                 self._store,
                 inbox_dir=self._inbox_dir,
                 files_dir=self._files_dir,
+                approve_relays=self._approve_relays,
                 outbox=self._outbox,
             )
             service.start()
