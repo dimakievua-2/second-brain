@@ -4,6 +4,7 @@ Run by the owner (scratch database). The end-to-end test needs poppler and tesse
 and is skipped without them.
 """
 
+import os
 import shutil
 import subprocess
 import sys
@@ -35,19 +36,26 @@ from secondbrain.modules.jobs.store import SqlJobStore, enqueue  # noqa: E402
 
 pytestmark = pytest.mark.db
 
-_STREAM = b"BT /F1 36 Tf 20 100 Td (Invoice number 4711 paid) Tj ET"
-# Hand-written one-page PDF without an xref table (poppler rebuilds it).
-TEXT_PDF = (
-    b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-    b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-    b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 200]/Contents 4 0 R"
-    b"/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
-    + b"4 0 obj<</Length %d>>stream\n" % len(_STREAM)
-    + _STREAM
-    + b"\nendstream endobj\n"
-    b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
-    b"trailer<</Root 1 0 R/Size 6>>\n%%EOF\n"
-)
+
+def make_pdf(sentence: str, size: int) -> bytes:
+    """Hand-written one-page PDF without an xref table (poppler rebuilds it)."""
+    stream = b"BT /F1 %d Tf 20 100 Td (%s) Tj ET" % (size, sentence.encode("ascii"))
+    return (
+        b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+        b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+        b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 200]/Contents 4 0 R"
+        b"/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
+        + b"4 0 obj<</Length %d>>stream\n" % len(stream)
+        + stream
+        + b"\nendstream endobj\n"
+        b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
+        b"trailer<</Root 1 0 R/Size 6>>\n%%EOF\n"
+    )
+
+
+# 36 non-whitespace characters: above the native-text threshold (25) in `needs_ocr()`.
+# At 20 pt the line is about 400 pt wide and fits the 612 pt page.
+TEXT_PDF = make_pdf("Invoice number 4711 was paid in full on time", 20)
 
 
 @pytest.fixture
@@ -299,6 +307,7 @@ def test_extract_end_to_end_native_pdf_and_ocr_image(sf, user_id, tmp_path):
     subprocess.run(
         ["pdftoppm", "-r", "200", "-gray", "-png", "-singlefile", "doc.pdf", "scan"],
         cwd=render,
+        env={**os.environ, "HOME": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "cache")},
         check=True,
         timeout=60,
     )
