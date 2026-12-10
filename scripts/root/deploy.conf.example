@@ -15,11 +15,12 @@ OLLAMA_MODELS_DIR="<ollama-models-dir>"
 # Data dirs under DATA_ROOT, name:uid:gid:mode (mode 3 or 4 octal digits, e.g. 0700 or 2770 for setgid).
 # Missing ones are created with this owner and mode; an existing dir with another owner stops the deploy (never
 # chowned); an existing dir with the same owner gets the mode (non-recursive). Each is an allowed bind source,
-# as the exact path only (their contents are container-writable).
-DATA_DIRS="postgres:<uid>:<gid>:0700 simplex:<uid>:<gid>:0700"
+# as the exact path only (their contents are container-writable). The uids/gids must match the images and
+# scripts/setup_data_volume.sh: postgres 999, simplex 10002, backend 10001 (files, inbox), inbox group 10010.
+DATA_DIRS="postgres:999:999:0700 simplex:10002:10002:0700 files:10001:10001:0700 inbox:10001:10010:2770"
 # Extra allowed bind sources (absolute paths, no ..), the path itself or anything below it, e.g. a directory under
 # DATA_ROOT such as <data-root>/secrets/backend. Must not be writable by containers. Symlinks in any bind source
-# are refused at deploy time.
+# are refused at deploy time. The backend's read-only key material needs: BIND_ALLOW="<data-root>/secrets/backend"
 BIND_ALLOW=""
 
 HEALTH_URL="http://127.0.0.1:8000/health"

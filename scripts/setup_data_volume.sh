@@ -11,15 +11,39 @@
 # while the volume is not mounted (e.g. a database container starting on the bare folder).
 #
 # It never overwrites an existing container file and adds nothing to /etc/crypttab or /etc/fstab.
+# Sourcing it (tests) only defines the settings and create_layout; nothing runs.
 set -euo pipefail
 
 # shellcheck source=scripts/data_volume_common.sh
-source "$(dirname "$(readlink -f "$0")")/data_volume_common.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/data_volume_common.sh"
 
 SIZE="${SIZE:-20G}"
 KEY_NAME="${KEY_NAME:-Second Brain files}"
 FS_LABEL="${FS_LABEL:-secondbrain}"
-PG_UID="${PG_UID:-999}" # uid of the postgres user inside the pgvector/postgres Debian image
+
+# Container users. Must match the deploy config's DATA_DIRS (scripts/root/deploy.conf.example) and the images:
+PG_UID=999        # postgres user of the pgvector/postgres Debian image (postgres/)
+BACKEND_UID=10001 # backend user and group, Dockerfile (files/, inbox/ owner, secrets/backend/)
+SIMPLEX_UID=10002 # SimpleX CLI user and group, deploy/simplex/Dockerfile (simplex/)
+INBOX_GID=10010   # shared inbox group, group_add of backend and simplex in deploy/compose.yml (inbox/)
+
+# The directory layout under root ($1), for owner $2. The data root itself is root-owned (sb-deploy refuses
+# anything else); the app creates files/originals itself, so files/ stays empty.
+create_layout() { # root owner
+    local r=$1 o=$2
+    install -d -o root -g "$o" -m 0750 "$r"
+    # The postgres image only chowns PGDATA (a subdirectory), so the bind source itself must be owned by its uid.
+    install -d -o "${PG_UID}" -g "${PG_UID}" -m 0700 "$r/postgres"
+    install -d -o "${SIMPLEX_UID}" -g "${SIMPLEX_UID}" -m 0700 "$r/simplex"
+    install -d -o "${BACKEND_UID}" -g "${BACKEND_UID}" -m 0700 "$r/files"
+    install -d -o "${BACKEND_UID}" -g "${INBOX_GID}" -m 2770 "$r/inbox"
+    install -d -o "$o" -g "$o" -m 0700 "$r/config" "$r/secrets" "$r/secrets/gnupg" "$r/backups"
+    install -d -o "${BACKEND_UID}" -g "${BACKEND_UID}" -m 0700 "$r/secrets/backend"
+    # install -m sets the mode without setgid on some systems; set it explicitly
+    chmod 2770 "$r/inbox"
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
 require_root
 require_owner
@@ -107,23 +131,10 @@ log "Mounting at ${MOUNT_POINT}"
 mount -o "${MOUNT_OPTS}" "${MAPPER_DEV}" "${MOUNT_POINT}"
 mounted_here=1
 rmdir "${MOUNT_POINT}/lost+found" 2>/dev/null || true
-chown "${OWNER}:${OWNER}" "${MOUNT_POINT}"
-chmod 750 "${MOUNT_POINT}"
 
 # ---------------------------------------------------- directory layout
 log "Creating the directory layout"
-mk() { install -d -o "${OWNER}" -g "${OWNER}" -m "$1" "${MOUNT_POINT}/$2"; }
-# The postgres image only chowns PGDATA (a subdirectory), so the bind source itself must be
-# owned by the image's postgres uid.
-install -d -o "${PG_UID}" -g "${PG_UID}" -m 700 "${MOUNT_POINT}/postgres"
-mk 750 files
-mk 750 files/originals
-mk 750 files/derived
-mk 700 files/inbox
-mk 700 simplex
-mk 700 secrets
-mk 700 config
-mk 700 backups
+create_layout "${MOUNT_POINT}" "${OWNER}"
 printf 'Encrypted data volume. Created %s.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"${MOUNT_POINT}/${SENTINEL}"
 chown "${OWNER}:${OWNER}" "${MOUNT_POINT}/${SENTINEL}"
 chmod 444 "${MOUNT_POINT}/${SENTINEL}"
@@ -137,7 +148,6 @@ chmod 600 "${BACKUP_DIR}/luks-header.img"
 
 # ---------------------------------------------------- GPG key
 log "Creating the GPG key \"${KEY_NAME}\""
-install -d -o "${OWNER}" -g "${OWNER}" -m 700 "${GNUPG_HOME}"
 gpg_owner() { runuser -u "${OWNER}" -- gpg --homedir "${GNUPG_HOME}" --batch --quiet "$@"; }
 
 pp=""
@@ -200,5 +210,9 @@ Next:
   2. Write down both passphrases offline. Without them the volume and files are unreadable,
      and the LUKS and GPG backups are useless.
   3. Put the stack's env file at ${MOUNT_POINT}/config/.env (mode 600).
-  4. After every reboot: sudo scripts/unlock_data_volume.sh
+  4. Backend key material, by hand (the backend gets no certify key and no passphrase): export the
+     encryption subkey only into ${MOUNT_POINT}/secrets/backend/gnupg and create a 32-byte
+     ${MOUNT_POINT}/secrets/backend/hmac.key, all owned by ${BACKEND_UID}; follow the backend-keyring
+     step of your deploy runbook. Then list the data dirs and secrets/backend in the deploy config.
+  5. After every reboot: sudo scripts/unlock_data_volume.sh
 EOF

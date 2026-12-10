@@ -17,7 +17,12 @@
 #
 # Output (stdout): a public-safe summary (step results, short shas, test counts, health status), then the line
 # "----- sb-deploy detail -----" and a redacted detail part (paths, listeners, members; no build output). The full
-# step output goes to a root-only log in LOG_DIR (last LOG_KEEP kept). Env-file values never appear anywhere.
+# step output goes to a root-only log in LOG_DIR (last LOG_KEEP kept). Secret env-file values are replaced by
+# "[redacted]" everywhere (see secret_values); the rest of the line stays readable.
+#
+# Stdin is /dev/null for the whole run: run by hand from a terminal, a step command under `timeout` sits in a
+# background process group, and touching the terminal (e.g. `compose run` setting up a TTY) would stop the whole
+# group with SIGTTOU/SIGTTIN, `timeout` included (uutils timeout does not ignore them), so the limit never fires.
 #
 # Exit codes: 0 ok, 64 usage, 65 volume/sentinel/env file, 66 fetch failed or FETCH_HEAD != sha,
 # 67 config/self-check/not root/tool missing, 68 compose policy refused, 69 data dir problem, 70 up failed,
@@ -53,10 +58,21 @@ DEADLINE=0
 FINAL_RC=0
 
 # ------------------------------------------------------------------ output
-# Lines that contain an env-file value (>= 6 chars) are replaced, wherever they would go.
+# Every secret env-file value (one per line in RED, longest first) is replaced by "[redacted]", wherever the line
+# would go. Left to right per value, so a value that occurs in the marker itself cannot loop.
 redact() {
     if [[ -n ${RED} && -s ${RED} ]]; then
-        awk 'NR == FNR { p[$0]; next } { for (k in p) if (index($0, k)) { print "[line removed]"; next } print }' "${RED}" -
+        awk 'NR == FNR { p[++n] = $0; next }
+            {
+                for (k = 1; k <= n; k++) {
+                    out = ""; rest = $0
+                    while ((i = index(rest, p[k])) > 0) {
+                        out = out substr(rest, 1, i - 1) "[redacted]"; rest = substr(rest, i + length(p[k]))
+                    }
+                    $0 = out rest
+                }
+                print
+            }' "${RED}" -
     else
         cat
     fi
@@ -396,7 +412,7 @@ s6_health_tests() {
         sleep 5
     done
     [[ $st == healthy ]] || fail 71 "backend not healthy in ${HEALTH_WAIT}s"
-    step_cmd run_t "${DC[@]}" --profile test run --build --rm backend-test || rc=$?
+    step_cmd run_t "${DC[@]}" --profile test run --build --rm -T backend-test || rc=$?
     counts="$(grep -Eo '[0-9]+ (passed|failed|skipped|errors?|xfailed|xpassed|deselected)' "${TMPD}/step.out" | tr '\n' ' ' || true)"
     pub "  tests: ${counts:-no counts found}"
     [[ $rc -eq 0 ]] || fail 72 "tests failed"
@@ -444,8 +460,9 @@ s7_checks() {
 }
 
 # ------------------------------------------------------------------ setup
-# Every env-file value of 6+ characters, as compose reads it (whitespace trimmed, quotes removed, an unquoted
-# " #comment" cut), plus the raw text after "=" when it differs. Each is a fixed string for redact().
+# Every env-file value as "KEY<TAB>value", as compose reads it (whitespace trimmed, quotes removed, an unquoted
+# " #comment" cut), plus "KEY<TAB>raw text after =" when that differs. Keys never contain a tab, so a value with a
+# tab stays whole after the first one. A multi-line double-quoted value is seen up to the end of its first line.
 env_values() { # file
     awk '{
         sub(/^[ \t]+/, ""); if ($0 == "" || substr($0, 1, 1) == "#") next
@@ -461,16 +478,28 @@ env_values() { # file
             j = index(v, "\t#"); if (j > 0) v = substr(v, 1, j - 1)
             sub(/[ \t\r]+$/, "", v)
         }
-        if (length(v) >= 6) print v
-        if (raw != v && length(raw) >= 6) print raw
+        key = $0; sub(/[ \t]*=.*/, "", key)
+        print key "\t" v
+        if (raw != v) print key "\t" raw
     }' "$1" 2>/dev/null
+}
+
+# The values to redact, longest first (a value containing another one is replaced whole): any value of 4+ chars
+# under a secret-looking key name; under other keys only token-like values (20+ chars, no "/", ":" or whitespace),
+# so names, paths and URLs such as secondbrain, Europe/Berlin or ws://simplex:5225 stay readable.
+secret_values() { # file
+    env_values "$1" | awk -F '\t' '{
+        k = toupper($1); v = substr($0, length($1) + 2)
+        if (k ~ /PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE|AUTH|COOKIE|SALT/) { if (length(v) >= 4) print v }
+        else if (length(v) >= 20 && v !~ /[\/: \t]/) print v
+    }' | awk '{ print length($0) "\t" $0 }' | sort -t "$(printf '\t')" -k1,1nr | cut -f 2- | awk '!seen[$0]++'
 }
 
 setup_run() {
     TMPD="$(mktemp -d "${RUN_BASE}/sb-deploy.XXXXXX")"
     chmod 0700 "${TMPD}"
     RED="${TMPD}/redact"
-    env_values "${ENV_FILE}" >"${RED}" || true
+    secret_values "${ENV_FILE}" >"${RED}" || true
     chmod 0600 "${RED}"
     install -d -o root -g root -m 0750 "${LOG_DIR}"
     LOG="${LOG_DIR}/${SHA:0:12}-$(date -u +%Y%m%dT%H%M%SZ).log"
@@ -498,6 +527,7 @@ main() {
         echo "sb-deploy: must run as root" >&2
         exit 67
     }
+    exec </dev/null # never read from or wait on a terminal (see the header)
     load_conf
     set_cmds
     exec 8>"${LOCK_FILE}"

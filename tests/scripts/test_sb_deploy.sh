@@ -143,7 +143,16 @@ if [[ $1 == compose ]]; then
         [[ -f $T/up-sleep ]] && sleep "$(cat "$T/up-sleep")"
         exit "$(cat "$T/up-rc" 2>/dev/null || echo 0)" ;;
     *" ps "*) echo cid-backend ;;
-    *" run "*) echo "===== 5 passed, 2 skipped in 1.0s ====="; exit "$(cat "$T/test-rc" 2>/dev/null || echo 0)" ;;
+    *" run "*)
+        if [[ -t 0 ]]; then
+            echo "run-stdin tty" >>"$T/calls"
+            # writing the terminal settings (unchanged) is what stops a background process group (SIGTTOU);
+            # only reading them (stty -g) would not
+            [[ -f $T/tty-touch ]] && s="$(stty -g 2>/dev/null)" && stty "$s" >/dev/null 2>&1
+        else
+            echo "run-stdin notty" >>"$T/calls"
+        fi
+        echo "===== 5 passed, 2 skipped in 1.0s ====="; exit "$(cat "$T/test-rc" 2>/dev/null || echo 0)" ;;
     *) exit 1 ;;
     esac
 elif [[ $1 == inspect ]]; then
@@ -553,14 +562,14 @@ test_up_health_tests() {
     check "up: failure -> 70" [ "$rc" -eq 70 ]
     check "up: build output not in the summary" out_lacks 'building backend'
     check "up: last lines of the failing command in the log" bash -c "grep -q 'last 20 lines of the failing command' '$T'/log/*.log"
-    check "up: env value redacted in the log" bash -c "! grep -rq '${SECRET}' '$T/log' && grep -rq 'line removed' '$T/log'"
+    check "up: env value redacted in the log" bash -c "! grep -rq '${SECRET}' '$T/log' && grep -rqF 'arg leak [redacted] here' '$T/log'"
     rm "$T/up-rc"
     echo starting >"$T/health"
     sed -i 's/^HEALTH_WAIT=.*/HEALTH_WAIT=0/' "$T/etc/deploy.conf"
     rc=0
     run "${SHA}" || rc=$?
     check "health: backend not healthy in time -> 71" [ "$rc" -eq 71 ]
-    check "health: no tests run" calls_lack 'run --build --rm backend-test'
+    check "health: no tests run" calls_lack 'run --build --rm -T backend-test'
     rm "$T/health"
     sed -i 's/^HEALTH_WAIT=.*/HEALTH_WAIT=30/' "$T/etc/deploy.conf"
     echo 1 >"$T/test-rc"
@@ -580,14 +589,62 @@ test_up_health_tests() {
 test_env_forms() {
     setup
     local rc
-    printf 'A=plainsecret1 # comment\nB="quotedsec22" # comment\n  export D=  spacedsec33\nF=trailsecret5   \n' >>"$T/data/config/.env"
+    printf 'A_TOKEN=plainsecret1 # comment\nB_SECRET="quotedsec22" # comment\n  export D_PASSWORD=  spacedsec33\nF_KEY=trailsecret5   \n' >>"$T/data/config/.env"
     printf 'value plainsecret1 used\nvalue quotedsec22 used\nvalue spacedsec33 used\nvalue trailsecret5 used\n' >"$T/up-echo"
     rc=0
     run "${SHA}" || rc=$?
     check "redact: run ok" [ "$rc" -eq 0 ]
     check "redact: inline comment, quotes, spaces -> values still redacted in the log" \
         bash -c "! grep -rqE 'plainsecret1|quotedsec22|spacedsec33|trailsecret5' '$T/log'"
-    check "redact: four lines removed" [ "$(grep -rh 'line removed' "$T/log" | wc -l)" -ge 5 ]
+    check "redact: the four lines kept, values replaced" [ "$(grep -rh '^value \[redacted\] used$' "$T/log" | wc -l)" -eq 4 ]
+    check "redact: no line dropped (old marker gone)" bash -c "! grep -rq 'line removed' '$T/log'"
+    teardown
+}
+
+# T-014 D-B: the value is replaced, the line stays; only secret-looking or token-like values.
+test_redact_values() {
+    setup
+    local rc
+    printf 'POSTGRES_DB=secondbrain\nPOSTGRES_USER=secondbrain\nSECRET_PART=supersecret\nSOME_ID=abcdefghijklmnopqrstuvwx\nTZ_NAME=Europe/Berlin\nSTORE_PATH=/srv/secondbrain/files/originals/xyz\nWS=ws://simplex:5225\n' >>"$T/data/config/.env"
+    printf 'Container secondbrain-backend-1  Started\nurl postgresql://secondbrain:%s@postgres/secondbrain\nid abcdefghijklmnopqrstuvwx end\npath /srv/secondbrain/files/originals/xyz tz Europe/Berlin ws://simplex:5225\n' "${SECRET}" >"$T/up-echo"
+    rc=0
+    run "${SHA}" || rc=$?
+    check "redact2: run ok" [ "$rc" -eq 0 ]
+    check "redact2: container name with secondbrain stays readable" grep -rqF 'Container secondbrain-backend-1  Started' "$T/log"
+    check "redact2: password replaced inside a longer line" grep -rqF 'url postgresql://secondbrain:[redacted]@postgres/secondbrain' "$T/log"
+    check "redact2: secret containing another value replaced whole" bash -c "! grep -rqF '[redacted]value' '$T/log' && ! grep -rqF '${SECRET}' '$T/log'"
+    check "redact2: 24-char token under a plain key replaced" grep -rqF 'id [redacted] end' "$T/log"
+    check "redact2: path, time zone and URL stay readable" \
+        grep -rqF 'path /srv/secondbrain/files/originals/xyz tz Europe/Berlin ws://simplex:5225' "$T/log"
+    check "redact2: summary readable (project name kept)" out_has "sb-deploy ${SHA:0:12}"
+    teardown
+}
+
+# T-014 D-A: no terminal reaches a step command; `compose run` gets -T.
+test_no_tty() {
+    setup
+    local rc
+    rc=0
+    run "${SHA}" || rc=$?
+    check "tty: run ok" [ "$rc" -eq 0 ]
+    check "tty: compose run gets -T" calls_have '^docker compose .* --profile test run --build --rm -T backend-test$'
+    check "tty: compose run sees no terminal on stdin" bash -c "grep -qx 'run-stdin notty' '$T/calls' && ! grep -q 'run-stdin tty' '$T/calls'"
+    if command -v script >/dev/null 2>&1; then
+        # A real pseudo-terminal on stdin (as when run by hand). The fake `docker run` touches the terminal if it
+        # gets one; before the fix this stopped the whole `timeout` group and the run never finished.
+        : >"$T/tty-touch"
+        : >"$T/calls"
+        local inner
+        inner="$(declare -f run); T=$(printf %q "$T"); DEPLOY=$(printf %q "${DEPLOY}"); SHA=${SHA}; run \"\$SHA\"; echo \"rc=\$?\" >\"\$T/tty-rc\""
+        timeout 60s script -qec "bash -c $(printf %q "$inner")" /dev/null >/dev/null 2>&1 </dev/null
+        # on failure the stopped group outlives `script`: kill what is left of this run
+        pkill -KILL -f -- "$T/" 2>/dev/null || true
+        check "tty: run by hand under a real terminal finishes with result ok" \
+            bash -c "grep -qx 'rc=0' '$T/tty-rc' && grep -qx 'result: ok' '$T/out'"
+        check "tty: no terminal reached compose run" bash -c "! grep -q 'run-stdin tty' '$T/calls'"
+    else
+        printf 'skip tty: real terminal test (no script command)\n'
+    fi
     teardown
 }
 
@@ -660,7 +717,7 @@ test_success_output() {
     check "success: no env value in the output" bash -c "! grep -qE '${SECRET}|quotedsecret123' '$T/out'"
     check "success: no env value in the log" bash -c "! grep -rqE '${SECRET}|quotedsecret123' '$T/log'"
     check "success: up -d --build with the env file" calls_have "^docker compose -p secondbrain -f $T/deploy/second-brain/deploy/compose.yml --env-file $T/data/config/.env up -d --build$"
-    check "success: test profile run" calls_have '^docker compose .* --profile test run --build --rm backend-test$'
+    check "success: test profile run" calls_have '^docker compose .* --profile test run --build --rm -T backend-test$'
     check "success: log rotation keeps ${LOG_KEEP:-20}" [ "$(find "$T/log" -name '*.log' | wc -l)" -eq 20 ]
     check "success: newest log kept" bash -c "ls '$T/log' | grep -q '^${SHA:0:12}-'"
     check "success: oldest logs removed" [ ! -e "$T/log/old1.log" ]
@@ -692,6 +749,8 @@ test_data_root_only
 test_up_health_tests
 test_checks
 test_env_forms
+test_redact_values
+test_no_tty
 test_time_limit_summary
 test_success_output
 test_script_text
