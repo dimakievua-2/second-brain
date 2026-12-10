@@ -6,6 +6,7 @@ Logs hold ids, event type names and counts only: never message text, links or na
 from __future__ import annotations
 
 import logging
+import posixpath
 import queue
 import uuid
 from collections.abc import Callable
@@ -60,12 +61,15 @@ class SimplexService:
         now: Callable[[], datetime] = utcnow,
         *,
         inbox_dir: str | Path | None = None,
+        files_dir: str = "/inbox",
         outbox: queue.Queue[tuple[uuid.UUID, str]] | None = None,
     ) -> None:
         self._c = client
         self._store = store
         self._now = now
         self._inbox = Path(inbox_dir) if inbox_dir else None  # None = files are not accepted
+        self._files_dir = posixpath.normpath(files_dir)  # the inbox as the CLI sees it
+        self._seen_ignored: set[str] = set()
         self._outbox = outbox
         self._user_id: int | None = None
         self._gone: set[str] = set()  # contacts already deleted (avoid repeats)
@@ -173,7 +177,11 @@ class SimplexService:
             logger.warning("simplex: unexpected contact request %s rejected", req_id)
             self._c.request(protocol.cmd_reject(req_id))
         else:
-            logger.debug("simplex: ignored event type %s", frame.type)
+            if frame.type not in self._seen_ignored:
+                self._seen_ignored.add(frame.type)
+                logger.info("simplex: ignored event type %s", frame.type)
+            else:
+                logger.debug("simplex: ignored event type %s", frame.type)
 
     def _on_item(self, item: IncomingItem) -> None:
         user_id = self._store.find_owner(item.contact_id)
@@ -216,20 +224,25 @@ class SimplexService:
         )
         try:
             frame = self._c.request(
-                # Bare name: the CLI resolves it inside its --files-folder (its own mount of the
-                # inbox, a different path than ours).
-                protocol.cmd_receive_file(item.file_id, name)
+                # Absolute path as the CLI container sees the inbox: a bare name would resolve
+                # against the CLI's working directory, not its --files-folder.
+                protocol.cmd_receive_file(
+                    item.file_id, protocol.cli_inbox_path(self._files_dir, name)
+                )
             )
         except ProtocolError as exc:
             # An inline file may already be on its way; completion or the timeout decides.
             logger.info("simplex: accepting file %s not confirmed (%s)", item.file_id, exc)
             return
+        logger.info("simplex: file offer accepted file=%s item=%s", item.file_id, item.external_id)
         if frame.type == "rcvFileAcceptedSndCancelled":
+            logger.info("simplex: file %s accepted but sender cancelled", item.file_id)
             self._file_failed(item.file_id, item.contact_id, user_id)
 
     def _on_file_event(self, ev: protocol.FileEvent) -> None:
         if self._inbox is None:
             return
+        logger.info("simplex: file event %s file=%s", ev.type, ev.file_id)
         pend = self._pending.get(ev.file_id) if ev.file_id is not None else None
         contact_id = ev.contact_id or (pend.contact_id if pend else None)
         user_id = self._store.find_owner(contact_id) if contact_id else None
@@ -247,9 +260,15 @@ class SimplexService:
         try:
             if ev.file_path is None or ev.external_id is None:
                 raise inbox_mod.IntakeError("incomplete_event")
-            name = inbox_mod.intake_file(self._inbox, ev.file_path)
+            reported = ev.file_path
+            if (
+                posixpath.isabs(reported)
+                and posixpath.dirname(posixpath.normpath(reported)) != self._files_dir
+            ):
+                raise inbox_mod.IntakeError("wrong_dir")
+            name = inbox_mod.intake_file(self._inbox, reported)
         except inbox_mod.IntakeError as exc:
-            logger.warning("simplex: received file refused (%s)", exc)
+            logger.warning("simplex: received file refused file=%s (%s)", ev.file_id, exc)
             if pend is not None:
                 inbox_mod.delete_quiet(self._inbox / pend.name)
             self._send(contact_id, user_id, REPLY_NOT_RECEIVED)
@@ -271,6 +290,8 @@ class SimplexService:
         if message_id is None:
             logger.info("simplex: redelivered file item %s skipped", ev.external_id)
             inbox_mod.delete_quiet(self._inbox / name)
+            return
+        logger.info("simplex: file stored file=%s message=%s", ev.file_id, message_id)
 
     def _file_failed(self, file_id: int | None, contact_id: str, user_id: uuid.UUID) -> None:
         assert self._inbox is not None
@@ -288,6 +309,7 @@ class SimplexService:
         for file_id, pend in list(self._pending.items()):
             if pend.deadline > now:
                 continue
+            logger.info("simplex: file %s timed out", file_id)
             try:
                 self._c.request(protocol.cmd_cancel_file(file_id))
             except ProtocolError as exc:
