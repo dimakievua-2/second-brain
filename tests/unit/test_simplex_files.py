@@ -29,7 +29,7 @@ NAME_MARK = "MARKER-FILE-NAME"
 
 
 class Env:
-    def __init__(self, tmp_path, responder=None, files_dir="/inbox"):
+    def __init__(self, tmp_path, responder=None, files_dir="/inbox", approve_relays=True):
         self.inbox = tmp_path / "inbox"
         self.inbox.mkdir()
         self.transport = FakeTransport(responder or default_responder())
@@ -42,6 +42,7 @@ class Env:
             self.clock,
             inbox_dir=self.inbox,
             files_dir=files_dir,
+            approve_relays=approve_relays,
             outbox=self.outbox,
         )
         self.svc.start()
@@ -73,6 +74,11 @@ def cmd_path(env, n=0):
     return env.receive_cmds()[n].split(" encrypt=off ", 1)[1]
 
 
+def chat_error(error_type="fileNotApproved", file_id=5, **extra):
+    err = {"type": error_type, **({"fileId": file_id} if file_id is not None else {}), **extra}
+    return event("chatError", chatError={"type": "errorAgent", "errorType": err})
+
+
 def accepted_path(env, n=0):
     """Just the `<uuid>.part` name of that path."""
     return cmd_path(env, n).rsplit("/", 1)[1]
@@ -82,7 +88,7 @@ def test_offer_is_accepted_with_our_own_name_in_the_inbox(env):
     env.offer(name="../../etc/passwd")
     assert len(env.receive_cmds()) == 1
     cmd = env.receive_cmds()[0]
-    assert cmd.startswith("/freceive 5 encrypt=off /inbox/")
+    assert cmd.startswith("/freceive 5 approved_relays=on encrypt=off /inbox/")
     path = cmd_path(env)
     # absolute, as the CLI container sees the inbox; the name is ours
     assert path.startswith("/inbox/") and ib.valid_inbox_name(path.removeprefix("/inbox/"))
@@ -483,6 +489,119 @@ def test_ignored_event_type_is_logged_once_per_type_at_info(env, caplog):
         env.feed(event("otherNew"))
         assert len(info_ignored()) == 2
     assert "somethingNew" in info_ignored()[0].getMessage()
+
+
+# ---- T-011: approved relays and fast failure on chatError -----------------------------------
+
+
+def test_receive_command_option_order_and_setting():
+    assert (
+        protocol.cmd_receive_file(5, "/inbox/a.part")
+        == "/freceive 5 approved_relays=on encrypt=off /inbox/a.part"
+    )
+    assert (
+        protocol.cmd_receive_file(5, "/inbox/a.part", approved_relays=False)
+        == "/freceive 5 encrypt=off /inbox/a.part"
+    )
+
+
+def test_setting_false_sends_the_old_command(tmp_path):
+    e = Env(tmp_path, approve_relays=False)
+    e.offer()
+    assert e.receive_cmds()[0].startswith("/freceive 5 encrypt=off /inbox/")
+
+
+def info_records(caplog, word):
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and word in r.getMessage()
+    ]
+
+
+def test_file_not_approved_fails_the_pending_file_at_once(env, caplog):
+    env.offer()
+    name = accepted_path(env)
+    (env.inbox / name).write_bytes(b"partial")
+    with caplog.at_level(logging.DEBUG):
+        env.feed(chat_error(unknownServers=["xftp://SERVER-ADDRESS-MARKER@relay.example:443"]))
+    assert env.sent() == ["Couldn't receive the file, please send it again."]
+    assert env.svc._pending == {}
+    assert env.transport.cmds("/fcancel 5") == ["/fcancel 5"]
+    assert not (env.inbox / name).exists()
+    failed = [r.getMessage() for r in caplog.records if "failed" in r.getMessage()]
+    assert failed == ["simplex: file 5 failed (fileNotApproved)"]
+    assert "SERVER-ADDRESS-MARKER" not in caplog.text and "relay.example" not in caplog.text
+    env.feed(chat_error())  # second error for the same file: no second reply
+    assert len(env.sent()) == 1
+
+
+def test_chat_error_for_unknown_or_missing_file_id_is_only_logged_once(env, caplog):
+    with caplog.at_level(logging.DEBUG):
+        env.feed(chat_error(file_id=99))
+        env.feed(chat_error(file_id=None))
+    assert env.sent() == [] and env.transport.cmds("/fcancel") == []
+    assert info_records(caplog, "chat error") == ["simplex: chat error fileNotApproved"]
+    with caplog.at_level(logging.DEBUG):
+        env.feed(chat_error("otherError", file_id=None))
+    assert len(info_records(caplog, "chat error")) == 2
+
+
+def test_unreadable_chat_error_is_logged_as_unknown(env, caplog):
+    with caplog.at_level(logging.DEBUG):
+        env.feed(event("chatError", chatError={"type": "errorStore"}))
+        env.feed(chat_error("bad type!" * 10, file_id=None))
+    assert info_records(caplog, "chat error") == ["simplex: chat error unknown"]
+    assert env.sent() == []
+
+
+def test_progress_events_make_no_info_line_but_new_types_do(env, caplog):
+    with caplog.at_level(logging.DEBUG):
+        for t in sorted(protocol.FILE_PROGRESS_EVENT_TYPES):
+            env.feed(event(t))
+        assert info_records(caplog, "") == []
+        env.feed(event("brandNewType"))
+    assert len(info_records(caplog, "brandNewType")) == 1
+
+
+def test_chat_error_after_owner_gone_drops_pending_silently(env):
+    env.offer()
+    name = accepted_path(env)
+    (env.inbox / name).write_bytes(b"x")
+    env.store.owner_contact = None
+    env.feed(chat_error())
+    assert env.sent() == [] and env.svc._pending == {}
+    assert not (env.inbox / name).exists()
+
+
+def test_failed_fcancel_does_not_stop_the_fast_failure(tmp_path):
+    base = default_responder()
+
+    def responder(cmd):
+        if cmd.startswith("/fcancel"):
+            return {"type": "chatCmdError", "chatError": {"type": "error"}}
+        return base(cmd)
+
+    e = Env(tmp_path, responder=responder)
+    e.offer()
+    name = accepted_path(e)
+    (e.inbox / name).write_bytes(b"x")
+    e.feed(chat_error())
+    assert e.sent() == ["Couldn't receive the file, please send it again."]
+    assert not (e.inbox / name).exists()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        event("chatError"),
+        event("chatError", chatError={"errorType": {"type": "x", "fileId": True}}),
+        event("chatError", chatError="text"),
+    ],
+)
+def test_parse_chat_error_is_tolerant(raw):
+    info = protocol.parse_chat_error(protocol.decode_frame(raw))
+    assert info.file_id is None
 
 
 def test_timedelta_constant():

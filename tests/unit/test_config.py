@@ -32,6 +32,12 @@ def test_special_characters_are_quoted(clean_env):
     assert s.database_url().password == "p@ss/w:rd#?"
 
 
+def test_simplex_approve_relays_default_and_override(clean_env):
+    base = {"postgres_db": "d", "postgres_user": "u", "postgres_password": "p"}
+    assert Settings(**base).simplex_approve_relays is True
+    assert Settings(**base, simplex_approve_relays=False).simplex_approve_relays is False
+
+
 def test_simplex_files_dir_default_and_override(clean_env):
     base = {"postgres_db": "d", "postgres_user": "u", "postgres_password": "p"}
     assert Settings(**base).simplex_files_dir == "/inbox"

@@ -62,8 +62,11 @@ class SimplexService:
         *,
         inbox_dir: str | Path | None = None,
         files_dir: str = "/inbox",
+        approve_relays: bool = True,
         outbox: queue.Queue[tuple[uuid.UUID, str]] | None = None,
     ) -> None:
+        self._approve_relays = approve_relays
+        self._seen_errors: set[str] = set()
         self._c = client
         self._store = store
         self._now = now
@@ -176,6 +179,10 @@ class SimplexService:
             req_id = protocol.parse_contact_request_id(frame)
             logger.warning("simplex: unexpected contact request %s rejected", req_id)
             self._c.request(protocol.cmd_reject(req_id))
+        elif frame.type == "chatError":
+            self._on_chat_error(protocol.parse_chat_error(frame))
+        elif frame.type in protocol.FILE_PROGRESS_EVENT_TYPES:
+            logger.debug("simplex: event %s", frame.type)
         else:
             if frame.type not in self._seen_ignored:
                 self._seen_ignored.add(frame.type)
@@ -227,7 +234,9 @@ class SimplexService:
                 # Absolute path as the CLI container sees the inbox: a bare name would resolve
                 # against the CLI's working directory, not its --files-folder.
                 protocol.cmd_receive_file(
-                    item.file_id, protocol.cli_inbox_path(self._files_dir, name)
+                    item.file_id,
+                    protocol.cli_inbox_path(self._files_dir, name),
+                    approved_relays=self._approve_relays,
                 )
             )
         except ProtocolError as exc:
@@ -303,6 +312,30 @@ class SimplexService:
             self._send(contact_id, user_id, REPLY_NOT_RECEIVED)
         except ProtocolError as exc:  # at most once; must not end the session
             logger.warning("simplex: failure reply not sent (%s)", exc)
+
+    def _on_chat_error(self, info: protocol.ChatErrorInfo) -> None:
+        """A chatError event: fail a pending file at once, else log the type name once."""
+        kind = info.error_type or "unknown"
+        pend = self._pending.get(info.file_id) if info.file_id is not None else None
+        if info.file_id is None or pend is None:
+            if kind not in self._seen_errors:
+                self._seen_errors.add(kind)
+                logger.info("simplex: chat error %s", kind)
+            else:
+                logger.debug("simplex: chat error %s", kind)
+            return
+        assert self._inbox is not None
+        logger.info("simplex: file %s failed (%s)", info.file_id, kind)
+        try:
+            self._c.request(protocol.cmd_cancel_file(info.file_id))
+        except ProtocolError as exc:  # may already be reset by the CLI: harmless
+            logger.debug("simplex: cancelling file %s failed (%s)", info.file_id, exc)
+        user_id = self._store.find_owner(pend.contact_id)
+        if user_id is None:
+            self._pending.pop(info.file_id, None)
+            inbox_mod.delete_quiet(self._inbox / pend.name)
+            return
+        self._file_failed(info.file_id, pend.contact_id, user_id)
 
     def _expire_files(self) -> None:
         now = self._now()

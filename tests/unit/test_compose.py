@@ -154,6 +154,22 @@ def test_simplex_entrypoint_writes_group_readable_files_to_the_inbox():
     assert "--create-bot-allow-files" in text
 
 
+def test_simplex_files_dir_default_matches_compose_mount_and_entrypoint():
+    from secondbrain.config import Settings
+
+    default = Settings.model_fields["simplex_files_dir"].default
+    doc = yaml.safe_load(COMPOSE.read_text())
+    targets = [
+        v["target"]
+        for v in _binds(doc["services"]["simplex"])
+        if v["source"].replace("${DATA_ROOT:-/srv/secondbrain}", "") == "/inbox"
+    ]
+    assert targets == [default]
+    text = (DEPLOY / "simplex" / "entrypoint.sh").read_text()
+    folders = re.findall(r"--files-folder\s+(\S+)", text)
+    assert folders == [default]
+
+
 def test_simplex_dockerfile_is_pinned():
     assert check_dockerfile(SIMPLEX_DOCKERFILE.read_text()) == []
 

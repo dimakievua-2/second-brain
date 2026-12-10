@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     # The inbox as the SimpleX CLI container sees it. Must match its compose mount target and the
     # CLI's --files-folder; received files are requested with an absolute path below it.
     simplex_files_dir: str = "/inbox"
+    # false = the CLI refuses files whose XFTP relays it does not know (fileNotApproved).
+    simplex_approve_relays: bool = True
     secrets_dir: str = "/run/sb-secrets"
     gpg_tmp_dir: str = "/run/sb-gnupg"
     # Optional: 40-hex fingerprint of the encryption subkey. Empty = the single one in the keyring.
