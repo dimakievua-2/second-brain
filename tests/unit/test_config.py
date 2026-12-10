@@ -94,6 +94,15 @@ def test_extraction_settings_accept_valid_overrides(clean_env):
     assert Settings(**BASE, ocr_langs="chi_sim+eng").ocr_langs == "chi_sim+eng"
 
 
+def test_ollama_defaults_and_validation(clean_env):
+    s = Settings(**BASE)
+    assert (s.ollama_url, s.ollama_model) == ("http://ollama:11434", "qwen3:4b-instruct")
+    assert (s.ollama_timeout_seconds, s.ollama_num_ctx) == (180, 4096)
+    for bad in ({"ollama_timeout_seconds": 0}, {"ollama_num_ctx": 0}):
+        with pytest.raises(ValueError):
+            Settings(**BASE, **bad)
+
+
 def test_missing_variable_names_only(clean_env):
     clean_env.setenv("POSTGRES_DB", "db1")
     clean_env.setenv("POSTGRES_USER", "very-secret-user")
