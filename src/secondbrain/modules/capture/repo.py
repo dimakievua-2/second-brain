@@ -1,0 +1,299 @@
+"""Storage for the capture flow: a transaction Protocol (faked in unit tests) and the SQL version.
+
+Every state change is conditional (`WHERE status = … [AND revision = …]`) and returns whether it
+applied, so a yes that races a correction can never overwrite it. Message text is read here and
+never logged.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Protocol
+
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session, sessionmaker
+
+from secondbrain.db.models import AiExecution, Capture, ChannelMessage
+from secondbrain.modules.capture import state
+from secondbrain.modules.jobs.store import enqueue
+
+CHANNEL = "simplex"
+KIND = "ai_extract"
+
+
+@dataclass(frozen=True)
+class CaptureRow:
+    id: uuid.UUID
+    user_id: uuid.UUID
+    message_id: uuid.UUID
+    status: str
+    revision: int
+    needs: str | None
+    extraction: dict[str, Any] | None
+    correction_message_ids: tuple[uuid.UUID, ...]
+    text: str | None  # the capture's own message (private)
+    received_at: datetime  # of that message
+
+
+@dataclass(frozen=True)
+class Execution:
+    """Numbers and a fixed error code. No text."""
+
+    model: str
+    duration_ms: int
+    valid_output: bool
+    first_try_valid: bool
+    prompt_tokens: int | None = None
+    eval_tokens: int | None = None
+    error: str | None = None
+
+
+class CaptureTx(Protocol):
+    def insert_message(
+        self, user_id: uuid.UUID, external_id: str, text: str | None, received_at: datetime
+    ) -> uuid.UUID | None: ...
+    def supersede_stale(self, user_id: uuid.UUID, cutoff: datetime, now: datetime) -> int: ...
+    def open_draft(self, user_id: uuid.UUID) -> CaptureRow | None: ...
+    def has_pending(self, user_id: uuid.UUID) -> bool: ...
+    def has_earlier_pending(self, user_id: uuid.UUID, capture_id: uuid.UUID) -> bool: ...
+    def add_capture(self, user_id: uuid.UUID, message_id: uuid.UUID, status: str) -> uuid.UUID: ...
+    def enqueue_extract(self, capture_id: uuid.UUID) -> None: ...
+    def get(self, capture_id: uuid.UUID) -> CaptureRow | None: ...
+    def texts(self, message_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, str | None]: ...
+    def transition(
+        self,
+        capture_id: uuid.UUID,
+        to: str,
+        expect: Sequence[str],
+        now: datetime,
+        *,
+        revision: int | None = None,
+    ) -> bool: ...
+    def write_draft(
+        self,
+        capture_id: uuid.UUID,
+        *,
+        expect_status: str,
+        expect_revision: int,
+        extraction: dict[str, Any],
+        starts_at: datetime | None,
+        ends_at: datetime | None,
+        all_day: bool,
+        needs: str | None,
+        revision: int,
+        correction_message_ids: Sequence[uuid.UUID],
+        now: datetime,
+    ) -> bool: ...
+    def record_execution(self, capture_id: uuid.UUID, run: Execution) -> None: ...
+
+
+class CaptureRepo(Protocol):
+    def tx(self) -> AbstractContextManager[CaptureTx]: ...
+
+
+def _row(c: Capture, text: str | None, received_at: datetime) -> CaptureRow:
+    return CaptureRow(
+        id=c.id,
+        user_id=c.user_id,
+        message_id=c.message_id,
+        status=c.status,
+        revision=c.revision,
+        needs=c.needs,
+        extraction=dict(c.extraction) if c.extraction is not None else None,
+        correction_message_ids=tuple(uuid.UUID(str(i)) for i in c.correction_message_ids or []),
+        text=text,
+        received_at=received_at,
+    )
+
+
+class SqlCaptureTx:
+    def __init__(self, session: Session) -> None:
+        self._s = session
+
+    def insert_message(
+        self, user_id: uuid.UUID, external_id: str, text: str | None, received_at: datetime
+    ) -> uuid.UUID | None:
+        stmt = (
+            pg_insert(ChannelMessage)
+            .values(
+                user_id=user_id,
+                channel=CHANNEL,
+                direction="in",
+                external_id=external_id,
+                text=text,
+                received_at=received_at,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["channel", "external_id"],
+                index_where=ChannelMessage.external_id.is_not(None),
+            )
+            .returning(ChannelMessage.id)
+        )
+        return self._s.execute(stmt).scalar_one_or_none()
+
+    def supersede_stale(self, user_id: uuid.UUID, cutoff: datetime, now: datetime) -> int:
+        res = self._s.execute(
+            update(Capture)
+            .where(
+                Capture.user_id == user_id,
+                Capture.status == state.AWAITING,
+                Capture.updated_at < cutoff,
+            )
+            .values(status=state.SUPERSEDED, updated_at=now)
+        )
+        return res.rowcount
+
+    def _select(self):  # noqa: ANN202
+        return select(Capture, ChannelMessage.text, ChannelMessage.received_at).join(
+            ChannelMessage, ChannelMessage.id == Capture.message_id
+        )
+
+    def open_draft(self, user_id: uuid.UUID) -> CaptureRow | None:
+        row = self._s.execute(
+            self._select()
+            .where(
+                Capture.user_id == user_id,
+                Capture.status == state.AWAITING,
+                Capture.deleted_at.is_(None),
+            )
+            .order_by(Capture.created_at.desc(), Capture.id.desc())
+            .limit(1)
+        ).first()
+        return _row(*row) if row else None
+
+    def has_pending(self, user_id: uuid.UUID) -> bool:
+        return (
+            self._s.scalar(
+                select(Capture.id)
+                .where(
+                    Capture.user_id == user_id,
+                    Capture.status.in_(state.PENDING_STATUSES),
+                    Capture.deleted_at.is_(None),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    def has_earlier_pending(self, user_id: uuid.UUID, capture_id: uuid.UUID) -> bool:
+        """Another capture of the user, created before this one, still waiting for the model."""
+        mine = select(Capture.created_at).where(Capture.id == capture_id).scalar_subquery()
+        return (
+            self._s.scalar(
+                select(Capture.id)
+                .where(
+                    Capture.user_id == user_id,
+                    Capture.id != capture_id,
+                    Capture.status.in_(state.PENDING_STATUSES),
+                    Capture.deleted_at.is_(None),
+                    Capture.created_at < mine,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    def add_capture(self, user_id: uuid.UUID, message_id: uuid.UUID, status: str) -> uuid.UUID:
+        cap = Capture(user_id=user_id, message_id=message_id, status=status)
+        self._s.add(cap)
+        self._s.flush()
+        return cap.id
+
+    def enqueue_extract(self, capture_id: uuid.UUID) -> None:
+        enqueue(self._s, KIND, {"capture_id": str(capture_id)})
+
+    def get(self, capture_id: uuid.UUID) -> CaptureRow | None:
+        row = self._s.execute(
+            self._select().where(Capture.id == capture_id, Capture.deleted_at.is_(None))
+        ).first()
+        return _row(*row) if row else None
+
+    def texts(self, message_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, str | None]:
+        if not message_ids:
+            return {}
+        rows = self._s.execute(
+            select(ChannelMessage.id, ChannelMessage.text).where(ChannelMessage.id.in_(message_ids))
+        ).all()
+        return {r[0]: r[1] for r in rows}
+
+    def transition(
+        self,
+        capture_id: uuid.UUID,
+        to: str,
+        expect: Sequence[str],
+        now: datetime,
+        *,
+        revision: int | None = None,
+    ) -> bool:
+        conds = [Capture.id == capture_id, Capture.status.in_(tuple(expect))]
+        if revision is not None:
+            conds.append(Capture.revision == revision)
+        res = self._s.execute(update(Capture).where(*conds).values(status=to, updated_at=now))
+        return res.rowcount == 1
+
+    def write_draft(
+        self,
+        capture_id: uuid.UUID,
+        *,
+        expect_status: str,
+        expect_revision: int,
+        extraction: dict[str, Any],
+        starts_at: datetime | None,
+        ends_at: datetime | None,
+        all_day: bool,
+        needs: str | None,
+        revision: int,
+        correction_message_ids: Sequence[uuid.UUID],
+        now: datetime,
+    ) -> bool:
+        res = self._s.execute(
+            update(Capture)
+            .where(
+                Capture.id == capture_id,
+                Capture.status == expect_status,
+                Capture.revision == expect_revision,
+            )
+            .values(
+                status=state.AWAITING,
+                extraction=extraction,
+                starts_at=starts_at,
+                ends_at=ends_at,
+                all_day=all_day,
+                needs=needs,
+                revision=revision,
+                correction_message_ids=[str(i) for i in correction_message_ids],
+                updated_at=now,
+            )
+        )
+        return res.rowcount == 1
+
+    def record_execution(self, capture_id: uuid.UUID, run: Execution) -> None:
+        self._s.add(
+            AiExecution(
+                capture_id=capture_id,
+                route="local",
+                model=run.model,
+                duration_ms=run.duration_ms,
+                valid_output=run.valid_output,
+                first_try_valid=run.first_try_valid,
+                prompt_tokens=run.prompt_tokens,
+                eval_tokens=run.eval_tokens,
+                error=run.error,
+            )
+        )
+        self._s.flush()
+
+
+class SqlCaptureRepo:
+    def __init__(self, factory: sessionmaker[Session]) -> None:
+        self._sf = factory
+
+    @contextmanager
+    def tx(self) -> Iterator[CaptureTx]:
+        with self._sf.begin() as session:
+            yield SqlCaptureTx(session)

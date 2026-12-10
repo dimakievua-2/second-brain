@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 
 from secondbrain.modules.channels.simplex import protocol
 from secondbrain.modules.channels.simplex.client import Client
@@ -31,6 +32,16 @@ logger = logging.getLogger(__name__)
 REPLY_TEXT = "Got it ✓"
 REPLY_PING = "pong"
 FILE_TIMEOUT = timedelta(minutes=10)
+
+
+class CaptureGateway(Protocol):
+    """What the adapter needs from the capture module (which never imports SimpleX)."""
+
+    def on_text(
+        self, user_id: uuid.UUID, external_id: str, text: str | None, received_at: datetime
+    ) -> str | None:
+        """Store the message and decide. Returns the reply, or None for a redelivery."""
+        ...
 
 
 def reply_for(item: IncomingItem) -> str:
@@ -64,7 +75,9 @@ class SimplexService:
         files_dir: str = "/inbox",
         approve_relays: bool = True,
         outbox: queue.Queue[tuple[uuid.UUID, str]] | None = None,
+        capture: CaptureGateway | None = None,
     ) -> None:
+        self._capture = capture
         self._approve_relays = approve_relays
         self._seen_errors: set[str] = set()
         self._c = client
@@ -201,10 +214,21 @@ class SimplexService:
             self._on_file_offer(user_id, item)
             return
         received_at = item.sent_at or self._now()
+        if self._capture is not None and item.kind == "text" and not self._is_command(item.text):
+            reply = self._capture.on_text(user_id, item.external_id, item.text, received_at)
+            if reply is None:
+                logger.info("simplex: redelivered item %s skipped", item.external_id)
+                return
+            self._send(item.contact_id, user_id, reply)
+            return
         if not self._store.insert_in(user_id, item.external_id, item.text, received_at):
             logger.info("simplex: redelivered item %s skipped", item.external_id)
             return
         self._send(item.contact_id, user_id, reply_for(item))
+
+    @staticmethod
+    def _is_command(text: str | None) -> bool:
+        return (text or "").lstrip().startswith("/")
 
     def _send(self, contact_id: str, user_id: uuid.UUID, text: str) -> None:
         self._c.request(protocol.cmd_send_text(contact_id, text))

@@ -58,9 +58,11 @@ class OllamaClient:
         timeout: float = 180.0,
         num_ctx: int = 4096,
         transport: httpx.BaseTransport | None = None,
+        keep_alive: str | None = None,
     ) -> None:
         self._timeout = timeout
         self._num_ctx = num_ctx
+        self._keep_alive = keep_alive  # None = not sent (Ollama's own default applies)
         self._http = httpx.Client(base_url=base_url, timeout=timeout, transport=transport)
 
     @property
@@ -92,7 +94,7 @@ class OllamaClient:
     def _chat(
         self, model: str, messages: list[dict[str, str]], timeout: float | None
     ) -> dict[str, Any]:
-        body = {
+        body: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": False,
@@ -100,6 +102,11 @@ class OllamaClient:
             "format": extraction_json_schema(),
             "options": {"temperature": 0, "num_ctx": self._num_ctx, "seed": SEED},
         }
+        if self._keep_alive is not None:
+            # Ollama takes a duration string ("30m") or a number of seconds (-1 = forever).
+            body["keep_alive"] = (
+                int(self._keep_alive) if self._keep_alive == "-1" else self._keep_alive
+            )
         return self._request("POST", "/api/chat", body, timeout)
 
     def chat_extract(

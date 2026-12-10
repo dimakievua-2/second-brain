@@ -96,11 +96,20 @@ def test_extraction_settings_accept_valid_overrides(clean_env):
 
 def test_ollama_defaults_and_validation(clean_env):
     s = Settings(**BASE)
-    assert (s.ollama_url, s.ollama_model) == ("http://ollama:11434", "qwen3:4b-instruct")
+    assert (s.ollama_url, s.ollama_model) == ("http://ollama:11434", "qwen3.5:4b")
     assert (s.ollama_timeout_seconds, s.ollama_num_ctx) == (180, 4096)
-    for bad in ({"ollama_timeout_seconds": 0}, {"ollama_num_ctx": 0}):
+    assert s.ollama_keep_alive == "30m"
+    for bad in (
+        {"ollama_timeout_seconds": 0},
+        {"ollama_num_ctx": 0},
+        {"ollama_keep_alive": "soon"},
+        {"ollama_keep_alive": "30"},
+        {"ollama_keep_alive": "-2"},
+    ):
         with pytest.raises(ValueError):
             Settings(**BASE, **bad)
+    for good in ("90s", "2h", "-1"):
+        assert Settings(**BASE, ollama_keep_alive=good).ollama_keep_alive == good
 
 
 def test_missing_variable_names_only(clean_env):

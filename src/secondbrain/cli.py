@@ -5,6 +5,7 @@
 `doc-extract (--pending | --retry-failed)`, `doc-search "<query>"` (ids only),
 `doc-text <id> [--page N]`.
 `ai-bench --models a,b [--repeat N] [--show-failures] < messages.jsonl`: compares local models.
+`capture-stats [--since YYYY-MM-DD]`: counts of drafts by outcome and median time to card.
 
 The pairing link is printed to the terminal only (with a QR code). It is never logged.
 """
@@ -231,6 +232,32 @@ def ai_bench(
     return 0
 
 
+def capture_stats(
+    rows_for: Callable[[datetime | None], list], since: str | None, *, out: TextIO
+) -> int:
+    """Numbers only. `since` is a Berlin-local date (midnight). 2 on a bad date."""
+    from secondbrain.modules.capture import stats
+
+    since_dt = None
+    if since is not None:
+        try:
+            since_dt = stats.since_utc(since)
+        except ValueError:
+            print("--since must be a date like 2026-12-01", file=sys.stderr)
+            return 2
+    print(stats.render(stats.compute(rows_for(since_dt))), file=out)
+    return 0
+
+
+def _stats_rows(since: datetime | None) -> list:
+    from sqlalchemy.orm import sessionmaker
+
+    from secondbrain.db.session import get_engine
+    from secondbrain.modules.capture.stats import fetch_rows
+
+    return fetch_rows(sessionmaker(get_engine(), expire_on_commit=False), since)
+
+
 def _ollama_client() -> OllamaClient:
     from secondbrain.config import load_settings
 
@@ -243,6 +270,7 @@ def main(
     store: Store | None = None,
     ai_client: OllamaClient | None = None,
     stdin: TextIO | None = None,
+    stats_rows: Callable[[datetime | None], list] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(prog="secondbrain.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -270,7 +298,11 @@ def main(
         action="store_true",
         help="print model output of failed items to stderr (private, don't paste)",
     )
+    cstats = sub.add_parser("capture-stats", help="how the text capture flow performed")
+    cstats.add_argument("--since", help="only messages from this date (YYYY-MM-DD, Berlin time)")
     args = parser.parse_args(argv)
+    if args.command == "capture-stats":
+        return capture_stats(stats_rows or _stats_rows, args.since, out=sys.stdout)
     if args.command == "ai-bench":
         models = [m.strip() for m in args.models.split(",") if m.strip()]
         if not models:

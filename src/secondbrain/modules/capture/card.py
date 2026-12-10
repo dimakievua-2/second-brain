@@ -1,0 +1,82 @@
+"""The draft card and every fixed bot text (English, built by Python, never by the model).
+
+Dates are formatted here from the resolver's result: English abbreviations (no locale), 24 h.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+
+from secondbrain.modules.ai.schema import Extraction
+from secondbrain.modules.ai.when import ResolvedWhen
+
+REPLY_READING = "Got it, reading…"
+REPLY_ACK = "Got it ✓"
+REPLY_SAVED = "Saved ✓ It will go to your calendar once that part is built."
+REPLY_DROPPED = "Dropped."
+REPLY_NO_DRAFT = "There is no open draft."
+REPLY_QUESTION = "Questions come later (M5)."
+REPLY_NOTED = "Noted."
+REPLY_CLOSED = "That draft was already closed, so nothing changed."
+REPLY_FAILED = "Sorry, I could not read that. Please send it again."
+QUESTION_WHEN = "When is it? For example: Tue 10:00."
+FOOTER = "Reply yes, no, or a correction."
+
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+_UNTITLED = "(untitled)"
+
+
+def _one_line(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _day(d: date | datetime) -> str:
+    return f"{WEEKDAYS[d.weekday()]} {d.day} {MONTHS[d.month - 1]}"
+
+
+def format_when(resolved: ResolvedWhen) -> str:
+    if resolved.all_day:
+        return f"{_day(resolved.local_start)} (all day)"
+    start, end = resolved.local_start, resolved.local_end
+    assert isinstance(start, datetime) and isinstance(end, datetime)
+    if start.date() == end.date():
+        return f"{_day(start)}, {start:%H:%M}–{end:%H:%M}"
+    return f"{_day(start)}, {start:%H:%M} – {_day(end)}, {end:%H:%M}"
+
+
+def render_card(
+    extraction: Extraction,
+    resolved: ResolvedWhen | None,
+    needs: str | None,
+    *,
+    updated: bool = False,
+    superseded_title: str | None = None,
+    was_superseded: bool = False,
+) -> str:
+    """The card text. `needs` set (or no `resolved`) replaces the When line by the one question."""
+    uncertain = set(extraction.uncertain_fields)
+
+    def mark(line: str, *names: str) -> str:
+        return line + " (?)" if uncertain.intersection(names) else line
+
+    title = _one_line(extraction.title) if extraction.title else ""
+    head = "Draft (updated): " if updated else "Draft: "
+    lines = [mark(head + (title or _UNTITLED), "title")]
+    if needs is not None or resolved is None:
+        lines.append(QUESTION_WHEN)
+    else:
+        lines.append(mark(f"When: {format_when(resolved)}", "when"))
+    if extraction.location:
+        lines.append(mark(f"Where: {_one_line(extraction.location)}", "location"))
+    items = [_one_line(i) for i in extraction.prep_items if i and i.strip()]
+    if items:
+        lines.append(mark(f"Bring: {', '.join(items)}", "prep_items"))
+    lines.append(FOOTER)
+    if was_superseded:
+        if superseded_title:
+            lines.append(f"The open draft '{_one_line(superseded_title)}' was dropped.")
+        else:
+            lines.append("The open draft was dropped.")
+    return "\n".join(lines)

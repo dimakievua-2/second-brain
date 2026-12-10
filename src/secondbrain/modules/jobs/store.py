@@ -16,9 +16,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from secondbrain.db.models import Job
 
-# Lower runs first; kinds not listed run last. A new file must not wait behind a long OCR job.
-KIND_PRIORITY: dict[str, int] = {"ingest_file": 0, "extract_text": 1}
-UNKNOWN_KIND_PRIORITY = 2
+# Lower runs first; kinds not listed run last. The owner waits for a draft card (`ai_extract`);
+# a new file must not wait behind a long OCR job.
+KIND_PRIORITY: dict[str, int] = {"ai_extract": 0, "ingest_file": 1, "extract_text": 2}
+UNKNOWN_KIND_PRIORITY = 3
 
 
 def kind_priority(kind: str) -> int:
