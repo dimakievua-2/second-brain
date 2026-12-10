@@ -7,6 +7,7 @@ never logged.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -14,16 +15,20 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
-from sqlalchemy import select, update
+from sqlalchemy import Text, cast, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql.expression import Exists
 
-from secondbrain.db.models import AiExecution, Capture, ChannelMessage
+from secondbrain.db.models import AiExecution, Capture, ChannelMessage, Job
 from secondbrain.modules.capture import state
 from secondbrain.modules.jobs.store import enqueue
 
+logger = logging.getLogger(__name__)
+
 CHANNEL = "simplex"
 KIND = "ai_extract"
+LIVE_JOB_STATUSES = ("pending", "running")
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,9 @@ class CaptureTx(Protocol):
     def open_draft(self, user_id: uuid.UUID) -> CaptureRow | None: ...
     def has_pending(self, user_id: uuid.UUID) -> bool: ...
     def has_earlier_pending(self, user_id: uuid.UUID, capture_id: uuid.UUID) -> bool: ...
+    def fail_stuck(
+        self, user_id: uuid.UUID, now: datetime, before: uuid.UUID | None = None
+    ) -> list[uuid.UUID]: ...
     def add_capture(self, user_id: uuid.UUID, message_id: uuid.UUID, status: str) -> uuid.UUID: ...
     def enqueue_extract(self, capture_id: uuid.UUID) -> None: ...
     def get(self, capture_id: uuid.UUID) -> CaptureRow | None: ...
@@ -94,6 +102,14 @@ class CaptureTx(Protocol):
 
 class CaptureRepo(Protocol):
     def tx(self) -> AbstractContextManager[CaptureTx]: ...
+
+
+def repair_stuck(
+    tx: CaptureTx, user_id: uuid.UUID, now: datetime, before: uuid.UUID | None = None
+) -> None:
+    """Fail captures that wait for a job that no longer exists (ids only, no reply)."""
+    for capture_id in tx.fail_stuck(user_id, now, before):
+        logger.warning("capture %s: stuck, marked failed", capture_id)
 
 
 def _row(c: Capture, text: str | None, received_at: datetime) -> CaptureRow:
@@ -166,7 +182,21 @@ class SqlCaptureTx:
         ).first()
         return _row(*row) if row else None
 
+    @staticmethod
+    def _live_job() -> Exists:
+        """An `ai_extract` job of this capture that is still going to run."""
+        return (
+            select(Job.id)
+            .where(
+                Job.kind == KIND,
+                Job.status.in_(LIVE_JOB_STATUSES),
+                Job.payload["capture_id"].astext == cast(Capture.id, Text),
+            )
+            .exists()
+        )
+
     def has_pending(self, user_id: uuid.UUID) -> bool:
+        """A capture of the user in `received`/`extracting` whose job is alive."""
         return (
             self._s.scalar(
                 select(Capture.id)
@@ -174,6 +204,7 @@ class SqlCaptureTx:
                     Capture.user_id == user_id,
                     Capture.status.in_(state.PENDING_STATUSES),
                     Capture.deleted_at.is_(None),
+                    self._live_job(),
                 )
                 .limit(1)
             )
@@ -181,7 +212,7 @@ class SqlCaptureTx:
         )
 
     def has_earlier_pending(self, user_id: uuid.UUID, capture_id: uuid.UUID) -> bool:
-        """Another capture of the user, created before this one, still waiting for the model."""
+        """Another capture of the user, created before this one, whose job is still alive."""
         mine = select(Capture.created_at).where(Capture.id == capture_id).scalar_subquery()
         return (
             self._s.scalar(
@@ -192,11 +223,36 @@ class SqlCaptureTx:
                     Capture.status.in_(state.PENDING_STATUSES),
                     Capture.deleted_at.is_(None),
                     Capture.created_at < mine,
+                    self._live_job(),
                 )
                 .limit(1)
             )
             is not None
         )
+
+    def fail_stuck(
+        self, user_id: uuid.UUID, now: datetime, before: uuid.UUID | None = None
+    ) -> list[uuid.UUID]:
+        """Mark captures in `received`/`extracting` without a live job `failed` (conditional).
+
+        `before`: only captures created before that capture. Returns the ids that were changed.
+        """
+        conds = [
+            Capture.user_id == user_id,
+            Capture.status.in_(state.PENDING_STATUSES),
+            Capture.deleted_at.is_(None),
+            ~self._live_job(),
+        ]
+        if before is not None:
+            mine = select(Capture.created_at).where(Capture.id == before).scalar_subquery()
+            conds += [Capture.id != before, Capture.created_at < mine]
+        res = self._s.execute(
+            update(Capture)
+            .where(*conds)
+            .values(status=state.FAILED, updated_at=now)
+            .returning(Capture.id)
+        )
+        return list(res.scalars())
 
     def add_capture(self, user_id: uuid.UUID, message_id: uuid.UUID, status: str) -> uuid.UUID:
         cap = Capture(user_id=user_id, message_id=message_id, status=status)

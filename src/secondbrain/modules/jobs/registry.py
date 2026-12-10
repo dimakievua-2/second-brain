@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from secondbrain.modules.jobs.store import JobRecord
@@ -25,7 +26,14 @@ class JobContinue(Exception):  # noqa: N818 - a signal, not an error
     """Raised by a handler that stopped at a safe point and wants to run again.
 
     Not a failure: no backoff, no `last_error`, attempts net unchanged, no failure hook.
+    `after` delays the next run (default: due at once). While it is not due, other jobs run.
     """
+
+    def __init__(self, after: timedelta = timedelta(0)) -> None:
+        super().__init__()
+        if after < timedelta(0):
+            raise ValueError("after must not be negative")
+        self.after = after
 
 
 Handler = Callable[[dict[str, Any]], None]

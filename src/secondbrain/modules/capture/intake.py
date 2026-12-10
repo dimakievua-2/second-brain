@@ -14,7 +14,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from secondbrain.modules.capture import card, state
-from secondbrain.modules.capture.repo import CaptureRepo, CaptureRow, CaptureTx
+from secondbrain.modules.capture.repo import CaptureRepo, CaptureRow, CaptureTx, repair_stuck
 from secondbrain.modules.capture.words import classify_reply
 
 logger = logging.getLogger(__name__)
@@ -49,6 +49,8 @@ class CaptureIntake:
             if message_id is None:
                 return None
             tx.supersede_stale(user_id, now - timedelta(days=state.STALE_DAYS), now)
+            # A capture whose job is gone must not block the fast path.
+            repair_stuck(tx, user_id, now)
             # Pending first: a draft that changes after this read only leads to queuing (safe).
             pending = tx.has_pending(user_id)
             draft = tx.open_draft(user_id)

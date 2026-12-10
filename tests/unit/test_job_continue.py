@@ -1,6 +1,7 @@
 import logging
 from datetime import timedelta
 
+import pytest
 from doc_fakes import T0, FakeJobStore
 from simplex_fakes import Clock
 
@@ -101,3 +102,29 @@ def test_other_exceptions_still_retry_with_backoff():
     runner.run_once()
     assert store.jobs[jid]["status"] == "pending" and store.jobs[jid]["attempts"] == 1
     assert store.jobs[jid]["last_error"] == "ValueError: handler failed"
+
+
+def test_continue_after_sets_run_after_and_lets_other_jobs_run():
+    order = []
+
+    def waiting(payload):
+        order.append("wait")
+        raise JobContinue(after=timedelta(seconds=5))
+
+    store, clock, runner = make(
+        {"ai_extract": waiting, "ingest_file": lambda p: order.append("ingest")}
+    )
+    jid = store.add("ai_extract")
+    runner.run_once()
+    assert store.jobs[jid]["run_after"] == clock.t + timedelta(seconds=5)
+    assert store.jobs[jid]["attempts"] == 0
+    store.add("ingest_file")
+    runner.run_once()  # the deferred job is not due: the ingest job runs
+    assert runner.run_once() is False
+    assert order == ["wait", "ingest"]
+
+
+def test_continue_default_is_zero_and_negative_is_rejected():
+    assert JobContinue().after == timedelta(0)
+    with pytest.raises(ValueError):
+        JobContinue(after=timedelta(seconds=-1))

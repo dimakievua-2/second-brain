@@ -66,9 +66,7 @@ class Env:
         self.client = FakeClient(*answers)
         self.replies = Replies()
         self.intake = CaptureIntake(self.repo, lambda: NOW)
-        self.handler = ExtractHandler(
-            self.repo, self.client, "m", self.replies, now=lambda: NOW, sleep=lambda s: None
-        )
+        self.handler = ExtractHandler(self.repo, self.client, "m", self.replies, now=lambda: NOW)
         self.jobs = SqlJobStore(factory)
         self.n = 0
 
@@ -206,3 +204,55 @@ def test_stats_from_sql(factory, engine, user):
     assert (s.total, s.first_try, s.corrected) == (1, 1, 0)
     assert s.median_seconds is not None
     assert compute(fetch_rows(factory, datetime(2030, 1, 1, tzinfo=UTC))).total == 0
+
+
+def test_waiting_ai_extract_does_not_block_ingest(factory, engine, user):
+    from secondbrain.modules.jobs.store import enqueue
+
+    with factory.begin() as s:
+        enqueue(s, "ai_extract", {})
+        enqueue(s, "ingest_file", {})
+    store = SqlJobStore(factory)
+    now = datetime.now(UTC) + timedelta(seconds=5)
+    job = store.claim(now)
+    assert job is not None and job.kind == "ai_extract"
+    store.defer(job.id, now, now + timedelta(seconds=5))
+    nxt = store.claim(now)
+    assert nxt is not None and nxt.kind == "ingest_file"
+    assert store.claim(now) is None  # the waiting job is not due yet
+    assert store.claim(now + timedelta(seconds=6)).id == job.id
+
+
+def test_stuck_capture_is_repaired_and_live_ones_are_kept(factory, engine, user):
+    env = Env(factory, user, DENTIST)
+    env.send("first")
+    env.send("second")  # both queued, both with a live job
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "UPDATE job SET status = 'done' WHERE id ="
+                " (SELECT id FROM job ORDER BY created_at, id LIMIT 1)"
+            )
+        )
+    with env.repo.tx() as tx:
+        stuck = tx.fail_stuck(user, NOW)
+    assert len(stuck) == 1
+    assert statuses(engine) == ["failed", "received"]  # the one with a live job is untouched
+    with env.repo.tx() as tx:
+        assert tx.fail_stuck(user, NOW) == []  # conditional: nothing left to change
+
+
+def test_has_earlier_pending_needs_a_live_job(factory, engine, user):
+    env = Env(factory, user)
+    env.send("first")
+    env.send("second")
+    with engine.connect() as c:
+        second = c.execute(
+            text("SELECT id FROM capture ORDER BY created_at DESC, id DESC LIMIT 1")
+        ).scalar_one()
+    with env.repo.tx() as tx:
+        assert tx.has_earlier_pending(user, second) and tx.has_pending(user)
+    with engine.begin() as c:
+        c.execute(text("UPDATE job SET status = 'failed'"))
+    with env.repo.tx() as tx:
+        assert not tx.has_earlier_pending(user, second) and not tx.has_pending(user)

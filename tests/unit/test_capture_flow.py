@@ -41,7 +41,6 @@ class Env:
             self.replies,
             "Europe/Berlin",
             lambda: self.now,
-            sleep=lambda s: None,
         )
         self.n = 0
 
@@ -408,3 +407,39 @@ def test_no_message_text_in_logs_jobs_or_executions(caplog):
         env.run()
     assert secret not in caplog.text
     assert secret not in repr(env.repo.runs)
+
+
+def test_stuck_earlier_capture_is_failed_and_the_later_one_proceeds(caplog):
+    env = Env(DENTIST)
+    env.send("first")
+    first = env.repo.last_capture().id
+    env.repo.live.discard(first)  # its job is gone
+    env.send("Dentist next Tuesday 10:00, bring X-ray")
+    _, p2 = env.repo.jobs[1]
+    with caplog.at_level(logging.WARNING):
+        env.handler(p2)
+    assert env.repo.status(first) == "failed"
+    assert f"capture {first}: stuck, marked failed" in caplog.text
+    assert env.replies.last.startswith("Draft: Dentist")
+    assert len(env.replies.sent) == 1  # nothing was said about the stuck one
+
+
+def test_earlier_capture_with_a_live_job_makes_the_later_one_wait():
+    env = Env(DENTIST)
+    env.send("first")
+    env.send("second")
+    _, p2 = env.repo.jobs[1]
+    with pytest.raises(JobContinue) as waiting:
+        env.handler(p2)
+    assert waiting.value.after == timedelta(seconds=5)
+    assert not env.repo.by_status("failed") and not env.replies.sent
+
+
+def test_fast_path_works_again_after_a_stuck_capture():
+    env = with_draft()
+    env.send("make it 11")
+    env.repo.live.clear()  # the correction's job is gone
+    assert env.send("yes") == card.REPLY_SAVED
+    assert len(env.repo.by_status("failed")) == 1
+    assert len(env.repo.by_status("confirmed")) == 1
+    assert env.repo.by_status("failed")[0].id not in env.repo.live

@@ -25,6 +25,7 @@ class FakeRepo:
         self.jobs: list[tuple[str, dict]] = []
         self.runs: list[tuple[uuid.UUID, Execution]] = []
         self.starts: dict[uuid.UUID, tuple] = {}
+        self.live: set[uuid.UUID] = set()  # captures whose ai_extract job is pending/running
 
     @contextmanager
     def tx(self):
@@ -76,20 +77,38 @@ class FakeTx:
                 return c
         return None
 
-    def has_pending(self, user_id):
-        return any(
-            c.user_id == user_id and c.status in ("received", "extracting")
-            for c in self.r.caps.values()
+    def _pending(self, cid, user_id) -> bool:
+        c = self.r.caps[cid]
+        return (
+            c.user_id == user_id and c.status in ("received", "extracting") and cid in self.r.live
         )
+
+    def has_pending(self, user_id):
+        return any(self._pending(cid, user_id) for cid in self.r.order)
 
     def has_earlier_pending(self, user_id, capture_id):
         for cid in self.r.order:
             if cid == capture_id:
                 return False
-            c = self.r.caps[cid]
-            if c.user_id == user_id and c.status in ("received", "extracting"):
+            if self._pending(cid, user_id):
                 return True
         return False
+
+    def fail_stuck(self, user_id, now, before=None):
+        failed = []
+        for cid in self.r.order:
+            if cid == before:
+                break
+            c = self.r.caps[cid]
+            if (
+                c.user_id == user_id
+                and c.status in ("received", "extracting")
+                and cid not in self.r.live
+            ):
+                self.r.caps[cid] = replace(c, status="failed")
+                self.r.updated[cid] = now
+                failed.append(cid)
+        return failed
 
     def add_capture(self, user_id, message_id, status):
         cid = uuid.uuid4()
@@ -103,6 +122,7 @@ class FakeTx:
 
     def enqueue_extract(self, capture_id):
         self.r.jobs.append(("ai_extract", {"capture_id": str(capture_id)}))
+        self.r.live.add(capture_id)
 
     def get(self, capture_id):
         return self.r.caps.get(capture_id)

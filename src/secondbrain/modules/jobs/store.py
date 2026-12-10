@@ -39,7 +39,9 @@ class JobStore(Protocol):
     def complete(self, job_id: uuid.UUID, now: datetime) -> None: ...
     def retry(self, job_id: uuid.UUID, run_after: datetime, error: str, now: datetime) -> None: ...
     def fail(self, job_id: uuid.UUID, error: str, now: datetime) -> None: ...
-    def defer(self, job_id: uuid.UUID, now: datetime) -> None: ...
+    def defer(
+        self, job_id: uuid.UUID, now: datetime, run_after: datetime | None = None
+    ) -> None: ...
     def recover_stale(self, now: datetime, older_than: timedelta) -> int: ...
 
 
@@ -87,14 +89,14 @@ class SqlJobStore:
     def fail(self, job_id: uuid.UUID, error: str, now: datetime) -> None:
         self._set(job_id, now, status="failed", locked_at=None, last_error=error)
 
-    def defer(self, job_id: uuid.UUID, now: datetime) -> None:
-        """Back to pending, due now. Undoes the attempt counted by `claim` (not a failure)."""
+    def defer(self, job_id: uuid.UUID, now: datetime, run_after: datetime | None = None) -> None:
+        """Back to pending, due at `run_after` (default now); gives back the claimed attempt."""
         self._set(
             job_id,
             now,
             status="pending",
             locked_at=None,
-            run_after=now,
+            run_after=run_after or now,
             attempts=func.greatest(Job.attempts - 1, 0),
         )
 
