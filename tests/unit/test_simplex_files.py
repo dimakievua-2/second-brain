@@ -115,7 +115,7 @@ def test_completion_under_the_inbox_dir_is_accepted(env):
     assert len(env.store.file_messages) == 1
 
 
-@pytest.mark.parametrize("folder", ["/data", "/other", "/inbox/sub", "/"])
+@pytest.mark.parametrize("folder", ["/data", "/other", "/inbox/sub", "/inbox/.tmp", "/"])
 def test_completion_in_another_absolute_dir_is_refused(env, folder):
     env.offer()
     name = accepted_path(env)

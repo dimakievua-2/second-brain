@@ -154,6 +154,17 @@ def test_simplex_entrypoint_writes_group_readable_files_to_the_inbox():
     assert "--create-bot-allow-files" in text
 
 
+def test_simplex_entrypoint_uses_a_private_temp_folder_inside_the_inbox():
+    text = (DEPLOY / "simplex" / "entrypoint.sh").read_text()
+    temps = re.findall(r"--temp-folder\s+(\S+)", text)
+    assert temps == ["/inbox/.tmp"]
+    mkdir = text.index("mkdir -p /inbox/.tmp")
+    chmod = text.index("chmod 0700 /inbox/.tmp")
+    exec_at = text.index("exec simplex-chat")
+    assert mkdir < chmod < exec_at
+    assert exec_at < text.index("--files-folder /inbox") < text.index("--temp-folder")
+
+
 def test_simplex_files_dir_default_matches_compose_mount_and_entrypoint():
     from secondbrain.config import Settings
 
@@ -168,6 +179,7 @@ def test_simplex_files_dir_default_matches_compose_mount_and_entrypoint():
     text = (DEPLOY / "simplex" / "entrypoint.sh").read_text()
     folders = re.findall(r"--files-folder\s+(\S+)", text)
     assert folders == [default]
+    assert re.findall(r"--temp-folder\s+(\S+)", text) == [default + "/.tmp"]
 
 
 def test_simplex_dockerfile_is_pinned():

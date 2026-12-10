@@ -80,6 +80,22 @@ def test_directory_is_refused_not_removed(box):
     assert (box / "dir").is_dir()
 
 
+@pytest.mark.parametrize("reported", ["{box}/.tmp/x.part", ".tmp/x.part"])
+def test_file_inside_the_temp_folder_is_never_taken(box, reported):
+    (box / ".tmp").mkdir()
+    (box / ".tmp" / "x.part").write_bytes(b"partial")
+    with pytest.raises(ib.IntakeError):
+        ib.intake_file(box, reported.format(box=box))
+    assert (box / ".tmp" / "x.part").read_bytes() == b"partial"
+
+
+def test_temp_folder_itself_is_refused_and_kept(box):
+    (box / ".tmp").mkdir()
+    with pytest.raises(ib.IntakeError):
+        ib.intake_file(box, ".tmp")
+    assert (box / ".tmp").is_dir()
+
+
 def test_missing_file_fails_closed(box):
     with pytest.raises(ib.IntakeError):
         ib.intake_file(box, str(box / "nothing.jpg"))
@@ -123,6 +139,20 @@ def test_sweep_removes_old_regular_files_only(box, tmp_path):
     assert not old.exists() and not other_old.exists()
     assert fresh.exists() and nested.exists()  # no recursion
     assert os.path.lexists(link) and outside.read_bytes() == b"keep"  # symlinks left alone
+
+
+def test_sweep_leaves_the_temp_folder_and_its_content(box):
+    tmp = box / ".tmp"
+    tmp.mkdir()
+    part = tmp / "x.part"
+    part.write_bytes(b"x")
+    old = box / "old.part"
+    old.write_bytes(b"x")
+    now = 10_000_000.0
+    for p in (part, tmp, old):
+        os.utime(p, (now - 30 * 86400, now - 30 * 86400))
+    assert ib.sweep_inbox(box, now=now) == 1
+    assert tmp.is_dir() and part.exists() and not old.exists()
 
 
 def test_sweep_of_missing_inbox_is_zero(tmp_path):
