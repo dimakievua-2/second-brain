@@ -16,6 +16,8 @@ from datetime import time as dtime
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
+from pydantic import ValidationError
+
 from secondbrain.modules.ai import prompt
 from secondbrain.modules.ai.ollama import (
     ChatResult,
@@ -123,7 +125,17 @@ class ExtractHandler:
         else:
             messages = prompt.build_messages(cap.text or "", cap.received_at, self._tz)
         result = self._call(capture_id, messages)
-        action = state.decide(result.extraction.intent, draft is not None)
+        if draft is not None:
+            action = state.decide(
+                result.extraction.intent,
+                True,
+                needs=draft.needs,
+                when_changed=state.when_changed(draft.extraction, result.extraction),
+                new_title=result.extraction.title,
+                draft_title=(draft.extraction or {}).get("title"),
+            )
+        else:
+            action = state.decide(result.extraction.intent, False)
 
         replaces = action is state.Action.REPLACE
         if replaces:
@@ -232,6 +244,14 @@ class ExtractHandler:
             if action in plain:
                 tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
                 return plain[action]
+
+            if action is state.Action.UPDATE and draft is not None:
+                try:
+                    extraction = state.merge_update(
+                        Extraction.model_validate(draft.extraction), extraction
+                    )
+                except ValidationError:
+                    logger.warning("capture %s: stored extraction unreadable", cap.id)
 
             resolved, needs = self._resolve(extraction, cap.received_at)
             starts, ends, all_day = self._times(resolved)
