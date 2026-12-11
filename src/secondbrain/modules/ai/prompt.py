@@ -137,6 +137,16 @@ CORRECTION_EXAMPLES: list[tuple[str, dict]] = [
             "when": {"weekday": "thu", "week_offset": 0, "time": "19:00"},
         },
     ),
+    (
+        "Original: Team workshop on Saturday at 10\nCorrection: duration 2 hours",
+        {
+            "intent": "correction",
+            "title": "Team workshop",
+            "when_text": "Saturday at 10",
+            "when": {"weekday": "sat", "week_offset": 0, "time": "10:00"},
+            "duration_min": 120,
+        },
+    ),
 ]
 
 
