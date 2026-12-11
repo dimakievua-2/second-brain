@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
 from typing import Any, Protocol
@@ -25,9 +26,10 @@ from secondbrain.modules.ai.ollama import (
     OllamaError,
     OllamaTimeout,
 )
-from secondbrain.modules.ai.schema import Extraction
+from secondbrain.modules.ai.schema import Extraction, Intent
 from secondbrain.modules.ai.when import NeedsQuestion, ResolvedWhen, resolve
 from secondbrain.modules.capture import card, state
+from secondbrain.modules.capture.duration import find_duration
 from secondbrain.modules.capture.intake import apply_word, utcnow
 from secondbrain.modules.capture.repo import CaptureRepo, CaptureRow, Execution, repair_stuck
 from secondbrain.modules.capture.words import classify_reply
@@ -40,6 +42,20 @@ KIND = "ai_extract"
 WAIT_AFTER = timedelta(seconds=5)  # a job that waits for an earlier message is tried again later
 
 Reply = Callable[[uuid.UUID, str], None]
+
+
+def _apply_reply_duration(
+    result: ChatResult, text: str | None, capture_id: uuid.UUID
+) -> ChatResult:
+    """A length in the newest reply beats the model's `duration_min` (Python reads lengths)."""
+    if result.extraction.intent is Intent.new_event:
+        return result
+    minutes = find_duration(text)
+    if minutes is None:
+        return result
+    logger.info("capture %s: duration from reply", capture_id)  # id only, never text or value
+    extraction = result.extraction.model_copy(update={"duration_min": minutes})
+    return replace(result, extraction=extraction)
 
 
 class Extractor(Protocol):
@@ -126,6 +142,7 @@ class ExtractHandler:
             messages = prompt.build_messages(cap.text or "", cap.received_at, self._tz)
         result = self._call(capture_id, messages)
         if draft is not None:
+            result = _apply_reply_duration(result, cap.text, capture_id)
             action = state.decide(
                 result.extraction.intent,
                 True,
