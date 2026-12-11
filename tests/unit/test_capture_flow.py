@@ -443,3 +443,79 @@ def test_fast_path_works_again_after_a_stuck_capture():
     assert len(env.repo.by_status("failed")) == 1
     assert len(env.repo.by_status("confirmed")) == 1
     assert env.repo.by_status("failed")[0].id not in env.repo.live
+
+
+# ---- T-018: answers to the draft's question update the draft ----------------------------------
+
+TUE_TIME = {"weekday": "tue", "week_offset": 0, "time": "10:00"}
+
+
+def needs_draft(*extra):
+    env = Env(NO_DATE, *extra)
+    env.send("Meeting with Anna")
+    env.run()
+    assert env.repo.last_capture().needs == "no_date"
+    return env
+
+
+@pytest.mark.parametrize("intent", ["other", "question", "confirmation", "correction"])
+def test_needs_draft_answer_updates_with_the_original_title(intent):
+    env = needs_draft({"intent": intent, "when": {"weekday": "tue", "time": "10:00"}})
+    env.say("Tue 10:00")
+    assert env.replies.last.startswith("Draft (updated): Meeting with Anna\nWhen: Tue 15 Dec")
+    assert env.repo.by_status("awaiting_confirmation")[0].needs is None
+
+
+def test_needs_draft_different_new_event_replaces():
+    other = {"intent": "new_event", "title": "Haircut", "when": {"day_offset": 1, "time": "14:00"}}
+    env = needs_draft(other, other)
+    env.say("Haircut tomorrow 14:00")
+    assert env.replies.last.startswith("Draft: Haircut")
+    assert len(env.repo.by_status("superseded")) == 1
+
+
+@pytest.mark.parametrize("title", ["Meeting with Anna", "Meeting"])
+def test_needs_draft_same_or_contained_title_updates(title):
+    env = needs_draft({"intent": "new_event", "title": title, "when": TUE_TIME})
+    env.say("Meeting Tue 10:00")
+    assert env.replies.last.startswith("Draft (updated): ")
+    assert not env.repo.by_status("superseded")
+
+
+def test_needs_draft_answer_without_when_asks_again():
+    env = needs_draft({"intent": "other"})
+    env.say("thanks!")
+    assert card.QUESTION_WHEN in env.replies.last
+    draft = env.repo.by_status("awaiting_confirmation")[0]
+    assert draft.revision == 1 and len(draft.correction_message_ids) == 1
+    assert draft.extraction["title"] == "Meeting with Anna"
+
+
+def test_no_needs_other_with_changed_time_updates():
+    env = with_draft({"intent": "other", "when": {**TUE_TIME, "time": "11:00"}})
+    env.say("Remember it is at 11")
+    assert env.replies.last.startswith("Draft (updated): Dentist\nWhen: Tue 15 Dec, 11:00")
+
+
+def test_no_needs_other_without_when_is_noted():
+    env = with_draft({"intent": "other"})
+    env.say("thanks")
+    assert env.replies.last == card.REPLY_NOTED
+    assert env.repo.by_status("awaiting_confirmation")[0].revision == 0
+
+
+@pytest.mark.parametrize(
+    ("intent", "reply"), [("other", card.REPLY_NOTED), ("question", card.REPLY_QUESTION)]
+)
+def test_no_needs_same_when_as_the_draft_is_not_an_update(intent, reply):
+    env = with_draft({"intent": intent, "when": TUE_TIME})
+    env.say("thanks")
+    assert env.replies.last == reply
+    assert env.repo.by_status("awaiting_confirmation")[0].revision == 0
+
+
+def test_time_only_answer_keeps_the_date():
+    env = with_draft({"intent": "correction", "when": {"time": "11:30"}})
+    env.say("11:30")
+    assert env.replies.last.startswith("Draft (updated): Dentist\nWhen: Tue 15 Dec, 11:30")
+    assert "Praxis Weber" in env.replies.last
