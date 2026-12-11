@@ -55,24 +55,71 @@ def test_needs_draft_new_event_title(new, old, action):
     ],
 )
 def test_no_needs_draft(intent, changed, action):
-    assert state.decide(intent, True, when_changed=changed) is action
+    assert state.decide(intent, True, changed=changed) is action
 
 
 def test_no_draft_ignores_the_extra_arguments():
-    assert state.decide(Intent.other, False, when_changed=True) is A.NOTED
+    assert state.decide(Intent.other, False, changed=True) is A.NOTED
     assert state.decide(Intent.new_event, False, needs="x") is A.CREATE
 
 
-def test_when_changed():
+def test_draft_changed_when():
     old = ext(when={"weekday": "tue", "time": "10:00"}).model_dump(mode="json")
-    assert not state.when_changed(old, ext(when={"weekday": "tue", "time": "10:00"}))
-    assert state.when_changed(old, ext(when={"weekday": "tue", "time": "11:00"}))
-    assert not state.when_changed(old, ext())
-    assert not state.when_changed(old, ext(when={"time": "10:00"}))  # time-only, same time
-    assert state.when_changed(old, ext(when={"time": "11:00"}))
-    assert state.when_changed({"bad": 1}, ext(when={"time": "11:00"}))
-    assert state.when_changed(None, ext(when={"time": "11:00"}))
-    assert not state.when_changed(None, ext())
+    assert not state.draft_changed(old, ext(when={"weekday": "tue", "time": "10:00"}))
+    assert state.draft_changed(old, ext(when={"weekday": "tue", "time": "11:00"}))
+    assert not state.draft_changed(old, ext())
+    assert not state.draft_changed(old, ext(when={"time": "10:00"}))  # time-only, same time
+    assert state.draft_changed(old, ext(when={"time": "11:00"}))
+    assert state.draft_changed({"bad": 1}, ext(when={"time": "11:00"}))
+    assert state.draft_changed(None, ext(when={"time": "11:00"}))
+    assert not state.draft_changed(None, ext())
+
+
+def test_draft_changed_other_fields():
+    old = ext(
+        when={"weekday": "tue", "time": "10:00"},
+        duration_min=60,
+        location="Praxis",
+        organisation="Org",
+        prep_items=["X-ray"],
+    ).model_dump(mode="json")
+    assert state.draft_changed(old, ext(duration_min=120))
+    assert not state.draft_changed(old, ext(duration_min=60))
+    assert state.draft_changed(old, ext(location="Home"))
+    assert not state.draft_changed(old, ext(location=" "))
+    assert state.draft_changed(old, ext(organisation="Other"))
+    assert state.draft_changed(old, ext(prep_items=["Card"]))
+    assert not state.draft_changed(old, ext(prep_items=[" ", ""]))
+    assert not state.draft_changed(old, ext(prep_items=["X-ray"]))
+    assert not state.draft_changed(old, ext(title="Reworded", when_text="x", document_role="r"))
+
+
+def test_draft_changed_unreadable_draft():
+    assert state.draft_changed(None, ext(duration_min=30))
+    assert state.draft_changed({"bad": 1}, ext(location="Home"))
+    assert state.draft_changed(None, ext(organisation="Org"))
+    assert state.draft_changed(None, ext(prep_items=["a"]))
+    assert not state.draft_changed(None, ext(prep_items=[" "], location=" "))
+
+
+def test_merge_new_duration_drops_old_end_time():
+    old = ext(when={"weekday": "wed", "time": "10:00", "end_time": "11:00"}, duration_min=None)
+    got = state.merge_update(old, ext(duration_min=120))
+    assert got.when == When(weekday="wed", time="10:00") and got.duration_min == 120
+    # an answer restating the end time together with a new duration: the duration wins
+    got = state.merge_update(old, ext(duration_min=120, when={"end_time": "11:00"}))
+    assert got.when.end_time is None
+
+
+def test_merge_new_end_time_is_kept_and_no_duration_keeps_old_end():
+    old = ext(when={"weekday": "wed", "time": "10:00", "end_time": "11:00"})
+    new = ext(duration_min=120, when={"time": "10:00", "end_time": "13:00"})
+    assert state.merge_update(old, new).when.end_time == "13:00"
+    assert state.merge_update(old, ext()).when == old.when
+
+
+def test_correction_examples_include_duration_shot():
+    assert any(a.get("duration_min") == 120 for _, a in prompt.CORRECTION_EXAMPLES)
 
 
 def test_when_part_helpers():

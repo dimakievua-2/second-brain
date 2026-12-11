@@ -130,7 +130,7 @@ class ExtractHandler:
                 result.extraction.intent,
                 True,
                 needs=draft.needs,
-                when_changed=state.when_changed(draft.extraction, result.extraction),
+                changed=state.draft_changed(draft.extraction, result.extraction),
                 new_title=result.extraction.title,
                 draft_title=(draft.extraction or {}).get("title"),
             )
