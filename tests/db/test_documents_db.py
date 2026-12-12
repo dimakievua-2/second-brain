@@ -162,7 +162,12 @@ def test_repo_record_is_idempotent_and_first_save_wins(sf, user_id):
     assert repo.has_link(m1) and repo.find_by_sha(SHA_A).id == r1.doc.id
 
 
-def test_file_message_and_job_are_one_transaction_and_dedupe_on_external_id(sf, user_id):
+def test_file_message_and_job_are_one_transaction_and_dedupe_on_external_id(
+    sf, user_id, monkeypatch
+):
+    monkeypatch.setattr(
+        "secondbrain.modules.channels.simplex.store.queue_file_capture", lambda *a, **k: None
+    )  # card job: tests/db/test_capture_files_db.py
     store = SqlStore(sf)
     mid = store.insert_file_message(user_id, "9", "c", "f.pdf", datetime.now(UTC), "x.part")
     assert mid is not None
@@ -251,7 +256,10 @@ def secrets(tmp_path):
     return tmp_path / "secrets"
 
 
-def test_ingest_dedup_tamper_and_verify_end_to_end(sf, user_id, secrets, tmp_path):
+def test_ingest_dedup_tamper_and_verify_end_to_end(sf, user_id, secrets, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "secondbrain.modules.channels.simplex.store.queue_file_capture", lambda *a, **k: None
+    )  # card job: tests/db/test_capture_files_db.py
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     replies = []
