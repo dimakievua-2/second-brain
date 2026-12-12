@@ -13,6 +13,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from secondbrain.db.models import AppUser, ChannelMessage, SimplexPairing
+from secondbrain.modules.capture.intake import queue_file_capture, utcnow
+from secondbrain.modules.capture.repo import SqlCaptureTx
 from secondbrain.modules.jobs.store import enqueue
 
 CHANNEL = "simplex"
@@ -174,6 +176,8 @@ class SqlStore:
             if message_id is None:
                 return None
             enqueue(s, "ingest_file", {"message_id": str(message_id), "inbox_name": inbox_name})
+            # Same transaction: the file is also a capture (the draft card comes from its text).
+            queue_file_capture(SqlCaptureTx(s), user_id, message_id, utcnow())
             return message_id
 
     def contact_for_message(self, message_id: uuid.UUID) -> tuple[uuid.UUID, str] | None:

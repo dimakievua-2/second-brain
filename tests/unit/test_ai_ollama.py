@@ -78,11 +78,13 @@ def test_retry_appends_error_then_succeeds():
     assert "invalid" in tail[1]["content"]
 
 
-def test_second_failure_raises_with_raw_output():
+def test_second_failure_carries_no_model_output():
     c = client(lambda req: reply(json.dumps({"intent": "dance", "x": OUT})))
     with pytest.raises(ExtractionFailed) as err:
         c.chat_extract("m", MSGS)
-    assert OUT in err.value.raw and OUT not in str(err.value)
+    assert not hasattr(err.value, "raw")
+    assert OUT not in str(err.value) and OUT not in repr(err.value.args)
+    assert OUT not in repr(vars(err.value))
 
 
 def test_timeout_and_connection_error():

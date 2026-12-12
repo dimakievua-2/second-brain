@@ -9,7 +9,8 @@ from datetime import UTC, datetime, timedelta
 
 from secondbrain.modules.ai.ollama import ChatResult
 from secondbrain.modules.ai.schema import Extraction
-from secondbrain.modules.capture.repo import CaptureRow, Execution
+from secondbrain.modules.capture.intake import queue_file_capture
+from secondbrain.modules.capture.repo import CaptureRow, Execution, FileMeta
 
 T0 = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)  # a Thursday
 
@@ -26,6 +27,31 @@ class FakeRepo:
         self.runs: list[tuple[uuid.UUID, Execution]] = []
         self.starts: dict[uuid.UUID, tuple] = {}
         self.live: set[uuid.UUID] = set()  # captures whose ai_extract job is pending/running
+        self.files: dict[uuid.UUID, FileMeta] = {}  # file messages
+        self.waits: set[uuid.UUID] = set()  # file messages whose text is still coming
+        self.pages: dict[uuid.UUID, list[str]] = {}  # ready document text per message
+
+    def add_file(
+        self,
+        intake_user,
+        external_id: str,
+        caption: str | None = None,
+        *,
+        name: str | None = "scan.pdf",
+        pages: list[str] | None = None,
+        wait: bool = False,
+        received_at: datetime = T0,
+    ) -> uuid.UUID:
+        """A stored file message and its capture (like `queue_file_capture`); the capture id."""
+        with self.tx() as tx:
+            mid = tx.insert_message(intake_user, external_id, caption, received_at)
+            assert mid is not None
+            self.files[mid] = FileMeta(name)
+            if pages is not None:
+                self.pages[mid] = pages
+            if wait:
+                self.waits.add(mid)
+            return queue_file_capture(tx, intake_user, mid, received_at)
 
     @contextmanager
     def tx(self):
@@ -170,6 +196,15 @@ class FakeTx:
 
     def record_execution(self, capture_id, run):
         self.r.runs.append((capture_id, run))
+
+    def file_meta(self, message_id):
+        return self.r.files.get(message_id)
+
+    def file_wait(self, message_id):
+        return message_id in self.r.waits
+
+    def document_pages(self, message_id):
+        return list(self.r.pages.get(message_id, []))
 
 
 class FakeClient:

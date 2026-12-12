@@ -145,6 +145,8 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
         settings.ollama_model,
         reply,
         settings.app_timezone,
+        doc_max_chars=settings.capture_doc_max_chars,
+        num_ctx=settings.ollama_num_ctx,
     )
     registry = {KIND: handler.kind(), EXTRACT_KIND: extract.kind(), CAPTURE_KIND: capture.kind()}
 

@@ -20,7 +20,15 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.sql.expression import Exists
 
-from secondbrain.db.models import AiExecution, Capture, ChannelMessage, Job
+from secondbrain.db.models import (
+    AiExecution,
+    Capture,
+    ChannelMessage,
+    Document,
+    DocumentPage,
+    Job,
+    MessageDocument,
+)
 from secondbrain.modules.capture import state
 from secondbrain.modules.jobs.store import enqueue
 
@@ -28,7 +36,16 @@ logger = logging.getLogger(__name__)
 
 CHANNEL = "simplex"
 KIND = "ai_extract"
+INGEST_KIND = "ingest_file"
+EXTRACT_KIND = "extract_text"
 LIVE_JOB_STATUSES = ("pending", "running")
+
+
+@dataclass(frozen=True)
+class FileMeta:
+    """A message that carries a file. `name` is the stored (sanitised) name, if it has one."""
+
+    name: str | None
 
 
 @dataclass(frozen=True)
@@ -98,6 +115,9 @@ class CaptureTx(Protocol):
         now: datetime,
     ) -> bool: ...
     def record_execution(self, capture_id: uuid.UUID, run: Execution) -> None: ...
+    def file_meta(self, message_id: uuid.UUID) -> FileMeta | None: ...
+    def file_wait(self, message_id: uuid.UUID) -> bool: ...
+    def document_pages(self, message_id: uuid.UUID) -> list[str]: ...
 
 
 class CaptureRepo(Protocol):
@@ -183,17 +203,83 @@ class SqlCaptureTx:
         return _row(*row) if row else None
 
     @staticmethod
-    def _live_job() -> Exists:
-        """An `ai_extract` job of this capture that is still going to run."""
+    def _live(kind: str, key: str, value: Any) -> Exists:  # noqa: ANN401
+        """A job of `kind` with `payload[key] == value` that is still going to run."""
         return (
             select(Job.id)
             .where(
-                Job.kind == KIND,
+                Job.kind == kind,
                 Job.status.in_(LIVE_JOB_STATUSES),
-                Job.payload["capture_id"].astext == cast(Capture.id, Text),
+                Job.payload[key].astext == value,
             )
             .exists()
         )
+
+    @classmethod
+    def _live_job(cls) -> Exists:
+        """An `ai_extract` job of this capture that is still going to run."""
+        return cls._live(KIND, "capture_id", cast(Capture.id, Text))
+
+    # ---- files -----------------------------------------------------------------------------
+
+    def file_meta(self, message_id: uuid.UUID) -> FileMeta | None:
+        """Not None when the message is a file (named, linked to a document or being ingested)."""
+        name = self._s.scalar(
+            select(ChannelMessage.file_name).where(ChannelMessage.id == message_id)
+        )
+        is_file = (
+            name is not None
+            or self._s.scalar(
+                select(MessageDocument.message_id)
+                .where(MessageDocument.message_id == message_id)
+                .limit(1)
+            )
+            is not None
+            or self._s.scalar(
+                select(Job.id)
+                .where(Job.kind == INGEST_KIND, Job.payload["message_id"].astext == str(message_id))
+                .limit(1)
+            )
+            is not None
+        )
+        return FileMeta(name) if is_file else None
+
+    def file_wait(self, message_id: uuid.UUID) -> bool:
+        """Is the document text of this file message still going to appear? One statement."""
+        linked_live = (
+            select(MessageDocument.document_id)
+            .join(Document, Document.id == MessageDocument.document_id)
+            .where(MessageDocument.message_id == message_id, Document.deleted_at.is_(None))
+            .exists()
+        )
+        ingest_live = self._live(INGEST_KIND, "message_id", str(message_id))
+        text_coming = (
+            select(Document.id)
+            .join(MessageDocument, MessageDocument.document_id == Document.id)
+            .where(
+                MessageDocument.message_id == message_id,
+                Document.deleted_at.is_(None),
+                Document.text_status == "pending",
+                self._live(EXTRACT_KIND, "document_id", cast(Document.id, Text)),
+            )
+            .exists()
+        )
+        return bool(self._s.scalar(select(((~linked_live) & ingest_live) | text_coming)))
+
+    def document_pages(self, message_id: uuid.UUID) -> list[str]:
+        """Page texts in order, only when the linked document's text is `done`."""
+        rows = self._s.scalars(
+            select(DocumentPage.text)
+            .join(Document, Document.id == DocumentPage.document_id)
+            .join(MessageDocument, MessageDocument.document_id == Document.id)
+            .where(
+                MessageDocument.message_id == message_id,
+                Document.deleted_at.is_(None),
+                Document.text_status == "done",
+            )
+            .order_by(DocumentPage.page_no)
+        ).all()
+        return list(rows)
 
     def has_pending(self, user_id: uuid.UUID) -> bool:
         """A capture of the user in `received`/`extracting` whose job is alive."""

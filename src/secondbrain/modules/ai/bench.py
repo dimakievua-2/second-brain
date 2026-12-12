@@ -238,10 +238,8 @@ def _one(client: OllamaClient, model: str, case: Case, keep_failure: bool) -> Me
         return MessageRun(case.id, "timeout", failed_score(case), client.timeout)
     except OllamaUnavailable:
         return MessageRun(case.id, "error", failed_score(case), 0.0)
-    except ExtractionFailed as exc:
-        return MessageRun(
-            case.id, "invalid", failed_score(case), 0.0, failure=exc.raw if keep_failure else None
-        )
+    except ExtractionFailed:  # the exception holds no model output (privacy)
+        return MessageRun(case.id, "invalid", failed_score(case), 0.0, failure=None)
     fields = score(res.extraction, case)
     run = MessageRun(
         case.id, "ok" if res.first_try_valid else "retry", fields, res.seconds, res.prompt_tokens

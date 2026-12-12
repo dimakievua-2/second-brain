@@ -324,7 +324,7 @@ def test_draft_closed_while_the_model_ran():
 
 
 def test_invalid_output_is_permanent_and_the_hook_answers():
-    env = Env(ExtractionFailed("SENTINEL-OUTPUT"))
+    env = Env(ExtractionFailed())
     env.send("hello")
     _, payload = env.repo.jobs.pop(0)
     with pytest.raises(PermanentJobError) as exc:
@@ -396,7 +396,7 @@ def test_bad_payload_is_permanent():
 def test_no_message_text_in_logs_jobs_or_executions(caplog):
     secret = "SENTINEL-MESSAGE-TEXT"
     caplog.set_level(logging.DEBUG)
-    env = Env({**DENTIST, "title": "Dentist"}, CORRECT_11, ExtractionFailed(secret))
+    env = Env({**DENTIST, "title": "Dentist"}, CORRECT_11, ExtractionFailed())
     env.send(f"Dentist {secret}")
     for _, payload in env.repo.jobs:
         assert secret not in repr(payload)

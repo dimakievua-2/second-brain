@@ -233,7 +233,25 @@ def test_stats_counts_and_median():
 def test_stats_empty():
     s = stats.compute([])
     assert s.total == 0 and s.median_seconds is None
-    assert "n/a" in stats.render(s)
+    assert s.files == 0 and s.max_prompt_tokens is None
+    out = stats.render(s)
+    assert "n/a" in out and "file captures: 0" in out and "max prompt tokens: n/a" in out
+
+
+def test_stats_file_captures_and_max_prompt_tokens():
+    S = stats.StatRow
+    data = [
+        S("confirmed", 0, 20.0, True, 1800),
+        S("awaiting_confirmation", 0, 30.0, True, 2300),
+        S("ignored", 0, 30.0, True, 1900),  # ignored: not counted as a file capture
+        S("confirmed", 0, 20.0, False, 1400),
+        S("failed", 0, None, True, None),
+    ]
+    s = stats.compute(data)
+    assert s.files == 3
+    assert s.max_prompt_tokens == 2300
+    out = stats.render(s)
+    assert "file captures: 3" in out and "max prompt tokens: 2300" in out
 
 
 def test_since_is_berlin_midnight():

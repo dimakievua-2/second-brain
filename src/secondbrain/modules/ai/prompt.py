@@ -150,6 +150,34 @@ CORRECTION_EXAMPLES: list[tuple[str, dict]] = [
 ]
 
 
+DOC_SENTENCE = (
+    "The user turn may include `Document text`: a letter or form the user received. "
+    "Take the appointment from it. The `Message` line wins on conflicts. "
+    "If the document names no appointment, the intent is other."
+)
+
+# Document mode only (a file with extracted text); invented.
+DOC_EXAMPLE: tuple[str, dict] = (
+    "Message: (none)\n"
+    "Document text:\n"
+    "Praxis Dr. Muster\n"
+    "Beispielstraße 12, 12345 Musterstadt\n"
+    "Einladung zur Vorsorgeuntersuchung\n"
+    "Ihr Termin: Dienstag, 20.01.2026, 10:15 Uhr\n"
+    "Bitte mitbringen: Versichertenkarte, Überweisung",
+    {
+        "intent": "new_event",
+        "title": "Vorsorgeuntersuchung",
+        "location": "Beispielstraße 12, 12345 Musterstadt",
+        "organisation": "Praxis Dr. Muster",
+        "document_role": "Einladung",
+        "prep_items": ["Versichertenkarte", "Überweisung"],
+        "when_text": "Dienstag, 20.01.2026, 10:15 Uhr",
+        "when": {"day": 20, "month": 1, "year": 2026, "weekday": "tue", "time": "10:15"},
+    },
+)
+
+
 def _base(system_extra: str, now: datetime, tz: str) -> list[dict[str, str]]:
     local = now.astimezone(ZoneInfo(tz))
     system = f"{SYSTEM_PROMPT}\nToday is {local:%A}, {local:%Y-%m-%d}."
@@ -165,9 +193,14 @@ def _shots(messages: list[dict[str, str]], shots: list[tuple[str, dict]]) -> Non
         messages.append({"role": "assistant", "content": json.dumps(expected, ensure_ascii=False)})
 
 
-def build_messages(text: str, now: datetime, tz: str = "Europe/Berlin") -> list[dict[str, str]]:
-    messages = _base("", now, tz)
+def build_messages(
+    text: str, now: datetime, tz: str = "Europe/Berlin", *, document: bool = False
+) -> list[dict[str, str]]:
+    """`document=True`: the user turn holds `Document text` (adds a sentence and one example)."""
+    messages = _base(DOC_SENTENCE if document else "", now, tz)
     _shots(messages, EXAMPLES)
+    if document:
+        _shots(messages, [DOC_EXAMPLE])
     messages.append({"role": "user", "content": text})
     return messages
 

@@ -26,6 +26,7 @@ WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 _UNTITLED = "(untitled)"
+FILE_NAME_MAX = 40
 
 
 def _one_line(value: str) -> str:
@@ -54,6 +55,7 @@ def render_card(
     updated: bool = False,
     superseded_title: str | None = None,
     was_superseded: bool = False,
+    file_name: str | None = None,
 ) -> str:
     """The card text. `needs` set (or no `resolved`) replaces the When line by the one question."""
     uncertain = set(extraction.uncertain_fields)
@@ -73,6 +75,8 @@ def render_card(
     items = [_one_line(i) for i in extraction.prep_items if i and i.strip()]
     if items:
         lines.append(mark(f"Bring: {', '.join(items)}", "prep_items"))
+    if file_name and file_name.strip():
+        lines.append(f"File: {_one_line(file_name)[:FILE_NAME_MAX]}")
     lines.append(FOOTER)
     if was_superseded:
         if superseded_title:

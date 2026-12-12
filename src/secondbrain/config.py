@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     ollama_num_ctx: int = 4096
     # How long Ollama keeps the model loaded after a call: "30m", "2h", "90s" or "-1" (forever).
     ollama_keep_alive: str = "30m"
+    # Capture of files (T-020): characters of document text sent to the model (budget: num_ctx).
+    capture_doc_max_chars: int = 3000
 
     @field_validator(
         "text_min_chars",
@@ -59,6 +61,7 @@ class Settings(BaseSettings):
         "extract_slice_seconds",
         "ollama_timeout_seconds",
         "ollama_num_ctx",
+        "capture_doc_max_chars",
     )
     @classmethod
     def _positive(cls, value: int) -> int:
