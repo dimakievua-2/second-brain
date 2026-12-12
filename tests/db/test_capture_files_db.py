@@ -135,7 +135,7 @@ def make_doc(engine, user, text_status="pending", deleted=False):
             ),
             {
                 "u": user,
-                "h": uuid.uuid4().hex,
+                "h": uuid.uuid4().hex * 2,
                 "k": uuid.uuid4().hex,
                 "s": text_status,
                 "d": deleted,
@@ -156,7 +156,7 @@ def add_page(engine, doc_id, no, body):
         c.execute(
             text(
                 "INSERT INTO document_page (document_id, page_no, text, method)"
-                " VALUES (:d, :n, :t, 'pdf_text')"
+                " VALUES (:d, :n, :t, 'native')"
             ),
             {"d": doc_id, "n": no, "t": body},
         )
