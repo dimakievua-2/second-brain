@@ -34,6 +34,21 @@ def apply_word(tx: CaptureTx, draft: CaptureRow, word: str, now: datetime) -> st
     return None
 
 
+def queue_file_capture(
+    tx: CaptureTx, user_id: uuid.UUID, message_id: uuid.UUID, now: datetime
+) -> uuid.UUID:
+    """A stored file message becomes a capture (no reply: the ingest job answers).
+
+    Called in the transaction that stores the message. The stale-draft step keeps a week-old
+    draft from meeting this file.
+    """
+    tx.supersede_stale(user_id, now - timedelta(days=state.STALE_DAYS), now)
+    capture_id = tx.add_capture(user_id, message_id, state.RECEIVED)
+    tx.enqueue_extract(capture_id)
+    logger.info("capture: %s queued (file)", capture_id)
+    return capture_id
+
+
 class CaptureIntake:
     def __init__(self, repo: CaptureRepo, now: Callable[[], datetime] = utcnow) -> None:
         self._repo = repo

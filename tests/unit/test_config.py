@@ -112,6 +112,13 @@ def test_ollama_defaults_and_validation(clean_env):
         assert Settings(**BASE, ollama_keep_alive=good).ollama_keep_alive == good
 
 
+def test_capture_doc_max_chars_default_and_validation(clean_env):
+    assert Settings(**BASE).capture_doc_max_chars == 3000
+    assert Settings(**BASE, capture_doc_max_chars=1500).capture_doc_max_chars == 1500
+    with pytest.raises(ValueError):
+        Settings(**BASE, capture_doc_max_chars=0)
+
+
 def test_missing_variable_names_only(clean_env):
     clean_env.setenv("POSTGRES_DB", "db1")
     clean_env.setenv("POSTGRES_USER", "very-secret-user")

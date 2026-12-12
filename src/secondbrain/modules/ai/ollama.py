@@ -34,11 +34,10 @@ class OllamaTimeout(OllamaError):
 
 
 class ExtractionFailed(OllamaError):
-    """No schema-valid answer after the retry. `raw` is the last output: private, never log it."""
+    """No schema-valid answer after the retry. Carries no model output (it may be private)."""
 
-    def __init__(self, raw: str = "") -> None:
+    def __init__(self) -> None:
         super().__init__("no valid extraction after retry")
-        self.raw = raw
 
 
 @dataclass(frozen=True)
@@ -161,7 +160,7 @@ class OllamaClient:
             prompt_tokens,
             eval_tokens,
         )
-        raise ExtractionFailed(raw)
+        raise ExtractionFailed
 
     def unload(self, model: str) -> None:
         self._request("POST", "/api/generate", {"model": model, "keep_alive": 0}, None)

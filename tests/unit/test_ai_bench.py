@@ -225,7 +225,8 @@ def test_percentiles_and_failures_listing():
     cases = bench.parse_cases(FIXTURE.read_text(encoding="utf-8"))
     client, _ = fake_ollama(bad_models={"bad"})
     with_f = bench.run_bench(client, cases, ["bad"], show_failures=True)
-    assert "garbage" in bench.render_failures(with_f)
+    # invalid answers carry no model output any more (T-020); only wrong-but-valid ones are shown
+    assert "garbage" not in bench.render_failures(with_f)
     assert "PRIVATE" in bench.render_failures(with_f)
     client, _ = fake_ollama(bad_models={"bad"})
     without = bench.run_bench(client, cases, ["bad"])

@@ -28,10 +28,16 @@ from secondbrain.modules.ai.ollama import (
 )
 from secondbrain.modules.ai.schema import Extraction, Intent
 from secondbrain.modules.ai.when import NeedsQuestion, ResolvedWhen, resolve
-from secondbrain.modules.capture import card, state
+from secondbrain.modules.capture import card, doctext, state
 from secondbrain.modules.capture.duration import find_duration
 from secondbrain.modules.capture.intake import apply_word, utcnow
-from secondbrain.modules.capture.repo import CaptureRepo, CaptureRow, Execution, repair_stuck
+from secondbrain.modules.capture.repo import (
+    CaptureRepo,
+    CaptureRow,
+    Execution,
+    FileMeta,
+    repair_stuck,
+)
 from secondbrain.modules.capture.words import classify_reply
 from secondbrain.modules.jobs.registry import JobContinue, JobError, JobKind, PermanentJobError
 from secondbrain.modules.jobs.store import JobRecord
@@ -40,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 KIND = "ai_extract"
 WAIT_AFTER = timedelta(seconds=5)  # a job that waits for an earlier message is tried again later
+FILE_WAIT_AFTER = timedelta(seconds=15)  # a file's text (OCR) takes minutes
+DEFAULT_DOC_MAX_CHARS = 3000
 
 Reply = Callable[[uuid.UUID, str], None]
 
@@ -71,6 +79,8 @@ class ExtractHandler:
         reply: Reply,
         timezone: str = "Europe/Berlin",
         now: Callable[[], datetime] = utcnow,
+        doc_max_chars: int = DEFAULT_DOC_MAX_CHARS,
+        num_ctx: int | None = None,
     ) -> None:
         self._repo = repo
         self._client = client
@@ -78,6 +88,8 @@ class ExtractHandler:
         self._reply = reply
         self._tz = timezone
         self._now = now
+        self._doc_max = doc_max_chars
+        self._num_ctx = num_ctx
 
     def kind(self) -> JobKind:
         return JobKind(self, self.on_final_failure)
@@ -105,6 +117,12 @@ class ExtractHandler:
             # An earlier capture whose job is gone would block this one forever: fail it first.
             repair_stuck(tx, first.user_id, self._now(), before=capture_id)
             waiting = tx.has_earlier_pending(first.user_id, capture_id)
+            file_waiting = False
+            if not waiting and tx.file_meta(first.message_id) is not None:
+                # The text of a file arrives later (ingest, then OCR); wait while those jobs live.
+                file_waiting = tx.file_wait(first.message_id)
+        if file_waiting:
+            raise JobContinue(after=FILE_WAIT_AFTER)
         if waiting:
             # An earlier message of this user is still being read (e.g. its job is waiting for a
             # retry). Jobs must apply in message order, so this one waits: the runner runs other
@@ -116,57 +134,91 @@ class ExtractHandler:
             if cap is None or cap.status not in state.PENDING_STATUSES:
                 return
             tx.transition(capture_id, state.EXTRACTING, state.PENDING_STATUSES, self._now())
+            cap_file = tx.file_meta(cap.message_id)
             draft = tx.open_draft(cap.user_id)
-            word = classify_reply(cap.text)
+            # A file is never an answer: a photo with the caption "ja" is not a yes.
+            word = None if cap_file is not None else classify_reply(cap.text)
             said: str | None = None
             texts: dict[uuid.UUID, str | None] = {}
             ids: list[uuid.UUID] = []
+            pages: list[str] = []
+            draft_file: FileMeta | None = None
             if draft is not None and word is not None:
                 # A bare yes/no that waited behind earlier work: apply it in order, no model.
                 said = apply_word(tx, draft, word, self._now()) or card.REPLY_CLOSED
                 tx.transition(capture_id, state.IGNORED, (state.EXTRACTING,), self._now())
                 logger.info("capture %s: %s applied to draft %s", capture_id, word, draft.id)
-            elif draft is not None:
-                ids = [draft.message_id, *draft.correction_message_ids]
-                texts = tx.texts(ids)
+            else:
+                if cap_file is not None:
+                    pages = tx.document_pages(cap.message_id)
+                if draft is not None:
+                    ids = [draft.message_id, *draft.correction_message_ids]
+                    texts = tx.texts(ids)
+                    draft_file = tx.file_meta(draft.message_id)
         if said is not None:
             self._say(cap.message_id, said)
             return
 
-        if draft is not None:
-            original, *corrections = [texts.get(i) or "" for i in ids]
-            messages = prompt.build_correction_messages(
-                original, [*corrections, cap.text or ""], cap.received_at, self._tz
+        caption = (cap.text or "").strip()
+        doc_text = doctext.join_pages(pages)
+        if cap_file is not None and doc_text:
+            # Document mode: the file reads alone; an open draft is not used as context.
+            messages = prompt.build_messages(
+                doctext.file_turn(caption, doc_text, self._doc_max),
+                cap.received_at,
+                self._tz,
+                document=True,
             )
-        else:
-            messages = prompt.build_messages(cap.text or "", cap.received_at, self._tz)
-        result = self._call(capture_id, messages)
-        if draft is not None:
-            result = _apply_reply_duration(result, cap.text, capture_id)
-            action = state.decide(
-                result.extraction.intent,
-                True,
-                needs=draft.needs,
-                changed=state.draft_changed(draft.extraction, result.extraction),
-                new_title=result.extraction.title,
-                draft_title=(draft.extraction or {}).get("title"),
-            )
-        else:
+            result = self._call(capture_id, messages)
             action = state.decide(result.extraction.intent, False)
-
-        replaces = action is state.Action.REPLACE
-        if replaces:
-            # A different event while a draft is open: read the new text alone.
-            result = self._call(
-                capture_id, prompt.build_messages(cap.text or "", cap.received_at, self._tz)
-            )
-            action = state.decide(result.extraction.intent, False)
-            if action is state.Action.NO_DRAFT:  # correction/confirmation without context
+            if action is state.Action.NO_DRAFT:
                 action = state.Action.NOTED
+        else:
+            if cap_file is not None and not caption:
+                # Nothing to read: no model call, no reply.
+                self._ignore(capture_id)
+                return
+            if draft is not None:
+                original, *corrections = [texts.get(i) or "" for i in ids]
+                if draft_file is not None:
+                    original = doctext.draft_summary(draft.extraction)
+                messages = prompt.build_correction_messages(
+                    original, [*corrections, cap.text or ""], cap.received_at, self._tz
+                )
+            else:
+                messages = prompt.build_messages(cap.text or "", cap.received_at, self._tz)
+            result = self._call(capture_id, messages)
+            if draft is not None:
+                result = _apply_reply_duration(result, cap.text, capture_id)
+                action = state.decide(
+                    result.extraction.intent,
+                    True,
+                    needs=draft.needs,
+                    changed=state.draft_changed(draft.extraction, result.extraction),
+                    new_title=result.extraction.title,
+                    draft_title=(draft.extraction or {}).get("title"),
+                )
+            else:
+                action = state.decide(result.extraction.intent, False)
+
+            if action is state.Action.REPLACE:
+                # A different event while a draft is open: read the new text alone.
+                result = self._call(
+                    capture_id, prompt.build_messages(cap.text or "", cap.received_at, self._tz)
+                )
+                action = state.decide(result.extraction.intent, False)
+                if action is state.Action.NO_DRAFT:  # correction/confirmation without context
+                    action = state.Action.NOTED
         logger.info("capture %s: action=%s", capture_id, action.value)
 
-        reply = self._finish(cap, draft, result.extraction, action)
-        self._say(cap.message_id, reply)
+        reply = self._finish(cap, draft, result.extraction, action, cap_file, draft_file)
+        if reply is not None:
+            self._say(cap.message_id, reply)
+
+    def _ignore(self, capture_id: uuid.UUID) -> None:
+        with self._repo.tx() as tx:
+            tx.transition(capture_id, state.IGNORED, (state.EXTRACTING,), self._now())
+        logger.info("capture %s: file without text or caption, ignored", capture_id)
 
     # ---- model call ------------------------------------------------------------------------
 
@@ -197,6 +249,14 @@ class ExtractHandler:
             if error == "invalid_output":
                 raise PermanentJobError(error)
             raise JobError(error)
+        # A retried call sums both attempts: only a first-try number is exact.
+        if (
+            self._num_ctx is not None
+            and result.first_try_valid
+            and result.prompt_tokens >= self._num_ctx - 16
+        ):
+            # Ollama drops the start of an over-long prompt silently: make it visible (id only).
+            logger.warning("capture %s: prompt at context limit", capture_id)
         with self._repo.tx() as tx:
             tx.record_execution(
                 capture_id,
@@ -239,8 +299,13 @@ class ExtractHandler:
         draft: CaptureRow | None,
         extraction: Extraction,
         action: state.Action,
-    ) -> str:
-        """Write the outcome in one transaction; returns the reply text."""
+        cap_file: FileMeta | None = None,
+        draft_file: FileMeta | None = None,
+    ) -> str | None:
+        """Write the outcome in one transaction; returns the reply text (None = send nothing).
+
+        A file capture that leads to no draft (`other`, question, nothing open) stays silent.
+        """
         now = self._now()
         with self._repo.tx() as tx:
             current = tx.open_draft(cap.user_id)
@@ -260,7 +325,7 @@ class ExtractHandler:
             }
             if action in plain:
                 tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
-                return plain[action]
+                return None if cap_file is not None else plain[action]
 
             if action is state.Action.UPDATE and draft is not None:
                 try:
@@ -292,7 +357,13 @@ class ExtractHandler:
                 tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
                 if not ok:
                     return card.REPLY_CLOSED
-                return card.render_card(extraction, resolved, needs, updated=True)
+                return card.render_card(
+                    extraction,
+                    resolved,
+                    needs,
+                    updated=True,
+                    file_name=draft_file.name if draft_file else None,
+                )
 
             # CREATE (possibly replacing the open draft)
             ok = tx.write_draft(
@@ -323,6 +394,7 @@ class ExtractHandler:
                 if dropped and draft
                 else None,
                 was_superseded=dropped,
+                file_name=cap_file.name if cap_file else None,
             )
 
     # ---- failure hook ----------------------------------------------------------------------
