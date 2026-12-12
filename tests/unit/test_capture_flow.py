@@ -519,3 +519,94 @@ def test_time_only_answer_keeps_the_date():
     env.say("11:30")
     assert env.replies.last.startswith("Draft (updated): Dentist\nWhen: Tue 15 Dec, 11:30")
     assert "Praxis Weber" in env.replies.last
+
+
+# ---- T-021: Python reads a length from the reply --------------------------------------------
+
+
+def stored_duration(env):
+    return env.repo.by_status("awaiting_confirmation")[0].extraction.get("duration_min")
+
+
+@pytest.mark.parametrize("intent", ["correction", "other", "confirmation"])
+def test_reply_length_updates_the_draft(intent):
+    env = with_draft({"intent": intent})  # the model leaves duration_min empty
+    env.say("duration 2 hours")
+    assert env.replies.last.startswith("Draft (updated): Dentist\nWhen: Tue 15 Dec, 10:00–12:00")
+    assert stored_duration(env) == 120
+    assert env.repo.by_status("awaiting_confirmation")[0].revision == 1
+
+
+def test_reply_length_beats_the_model_value():
+    env = with_draft({"intent": "correction", "duration_min": 90})
+    env.say("2 hours")
+    assert stored_duration(env) == 120
+    assert "10:00–12:00" in env.replies.last
+
+
+def test_reply_length_in_german_and_ukrainian():
+    env = with_draft({"intent": "other"}, {"intent": "other"})
+    env.say("Dauer 90 Minuten")
+    assert "10:00–11:30" in env.replies.last
+    env.say("тривалість 3 години")
+    assert "10:00–13:00" in env.replies.last
+    assert stored_duration(env) == 180
+
+
+def test_new_event_with_a_length_is_left_alone():
+    other = {"intent": "new_event", "title": "Haircut", "when": {"day_offset": 1, "time": "14:00"}}
+    env = with_draft(other, other)
+    env.say("Haircut tomorrow 14:00 for 3 hours")
+    assert env.replies.last.startswith("Draft: Haircut")
+    assert stored_duration(env) is None
+
+
+def test_no_open_draft_never_calls_the_parser(monkeypatch):
+    import secondbrain.modules.capture.handler as handler_module
+
+    calls = []
+    monkeypatch.setattr(handler_module, "find_duration", lambda t: calls.append(t))
+    env = Env(DENTIST)
+    env.say("Dentist next Tuesday 10:00 for 2 hours")
+    assert calls == []
+    assert stored_duration(env) is None
+
+
+def test_needs_draft_reply_with_a_length_carries_it():
+    env = needs_draft({"intent": "other", "when": TUE_TIME})
+    env.say("Tue 10:00, 2 hours")
+    assert env.replies.last.startswith("Draft (updated): Meeting with Anna")
+    assert "10:00–12:00" in env.replies.last
+    assert stored_duration(env) == 120
+
+
+def test_reply_without_a_length_keeps_the_model_value():
+    env = with_draft({"intent": "correction", "duration_min": 45})
+    env.say("make it shorter")
+    assert stored_duration(env) == 45
+
+
+def test_unchanged_length_is_only_noted():
+    env = Env({**DENTIST, "duration_min": 60}, {"intent": "other"})
+    env.send("Dentist next Tuesday 10:00, bring X-ray, 1 hour")
+    env.run()
+    env.say("1 hour")
+    assert env.replies.last == card.REPLY_NOTED
+    assert env.repo.by_status("awaiting_confirmation")[0].revision == 0
+
+
+def test_offset_in_the_reply_is_not_a_length():
+    env = with_draft({"intent": "other"})
+    env.say("remind me in 2 hours")
+    assert env.replies.last == card.REPLY_NOTED
+    assert stored_duration(env) is None
+
+
+def test_duration_log_line_has_no_message_text(caplog):
+    caplog.set_level(logging.DEBUG)
+    env = with_draft({"intent": "correction"})
+    env.say("SENTINEL-TEXT 2 hours")
+    assert "duration from reply" in caplog.text
+    assert "SENTINEL-TEXT" not in caplog.text
+    record = next(r for r in caplog.records if "duration from reply" in r.getMessage())
+    assert record.getMessage() == f"capture {env.repo.last_capture().id}: duration from reply"
