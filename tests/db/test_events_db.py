@@ -1,0 +1,316 @@
+"""DB tests for 0007 and saving an event on yes. Run by the owner (scratch database)."""
+
+import sys
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "unit"))
+
+from capture_fakes import DENTIST, FakeClient, Replies  # noqa: E402
+
+from secondbrain.modules.capture.handler import ExtractHandler  # noqa: E402
+from secondbrain.modules.capture.intake import CaptureIntake  # noqa: E402
+from secondbrain.modules.capture.repo import SqlCaptureRepo  # noqa: E402
+from secondbrain.modules.events.backfill import run_backfill  # noqa: E402
+from secondbrain.modules.events.handler import SendReminderHandler  # noqa: E402
+from secondbrain.modules.events.repo import (  # noqa: E402
+    SqlBackfillRepo,
+    SqlEventRepo,
+    save_from_capture,
+)
+from secondbrain.modules.jobs.store import SqlJobStore  # noqa: E402
+
+pytestmark = pytest.mark.db
+
+NOW = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)  # a Thursday
+TZ = "Europe/Berlin"
+YES_REPLY = "Saved ✓ Reminders: Mon 14 Dec 18:00, Tue 15 Dec 08:00."
+
+
+@pytest.fixture
+def cfg(scratch_url):
+    c = Config(str(ROOT / "alembic.ini"))
+    c.attributes["url"] = scratch_url
+    return c
+
+
+@pytest.fixture
+def engine(scratch_url, cfg):
+    command.upgrade(cfg, "head")
+    e = create_engine(scratch_url)
+    with e.begin() as conn:
+        conn.execute(text("TRUNCATE job, document, channel_message, app_user CASCADE"))
+    yield e
+    e.dispose()
+
+
+@pytest.fixture
+def factory(engine):
+    return sessionmaker(engine, expire_on_commit=False)
+
+
+@pytest.fixture
+def user(engine):
+    with engine.begin() as conn:
+        return conn.execute(
+            text("INSERT INTO app_user (display_name) VALUES ('t') RETURNING id")
+        ).scalar_one()
+
+
+class Env:
+    def __init__(self, factory, user, *answers):
+        self.factory, self.user = factory, user
+        self.repo = SqlCaptureRepo(factory)
+        self.client = FakeClient(*answers)
+        self.replies = Replies()
+        self.intake = CaptureIntake(self.repo, lambda: NOW, TZ)
+        self.handler = ExtractHandler(self.repo, self.client, "m", self.replies, now=lambda: NOW)
+        self.jobs = SqlJobStore(factory)
+        self.n = 0
+
+    def send(self, body):
+        self.n += 1
+        return self.intake.on_text(self.user, f"ext-{self.n}", body, NOW)
+
+    def run(self):
+        # Only ai_extract jobs: reminder jobs are due in the future and stay pending.
+        while (job := self.jobs.claim(datetime.now(UTC) + timedelta(seconds=5))) is not None:
+            if job.kind == "ai_extract":
+                self.handler(job.payload)
+            self.jobs.complete(job.id, NOW)
+
+    def draft_and_yes(self):
+        self.send("Dentist next Tuesday 10:00, bring X-ray")
+        self.run()
+        return self.send("yes")
+
+
+def count(engine, table):
+    with engine.connect() as c:
+        return c.execute(text(f"SELECT count(*) FROM {table}")).scalar_one()  # noqa: S608
+
+
+def test_0007_down_and_up_again(cfg, engine):
+    command.downgrade(cfg, "0006_capture")
+    with engine.connect() as c:
+        tables = set(
+            c.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'")).scalars()
+        )
+    assert tables.isdisjoint({"event", "prep_item", "event_document", "reminder"})
+    command.upgrade(cfg, "head")
+
+
+def test_yes_saves_event_prep_items_reminders_and_jobs(engine, factory, user):
+    env = Env(factory, user, {**DENTIST, "prep_items": ["X-ray", " ", "referral"]})
+    assert env.draft_and_yes() == YES_REPLY
+    with engine.connect() as c:
+        ev = c.execute(text("SELECT title, location, status, all_day, ends_at FROM event")).one()
+        assert (ev.title, ev.location, ev.status, ev.all_day) == (
+            "Dentist",
+            "Praxis Weber",
+            "confirmed",
+            False,
+        )
+        items = c.execute(text("SELECT text FROM prep_item ORDER BY sort_order")).scalars().all()
+        assert items == ["X-ray", "referral"]
+        rems = c.execute(text("SELECT id, kind, status FROM reminder ORDER BY remind_at")).all()
+        assert [(r.kind, r.status) for r in rems] == [
+            ("evening_before", "scheduled"),
+            ("before", "scheduled"),
+        ]
+        jobs = c.execute(
+            text("SELECT payload, run_after FROM job WHERE kind='send_reminder' ORDER BY run_after")
+        ).all()
+        assert [j.payload for j in jobs] == [{"reminder_id": str(r.id)} for r in rems]
+        assert jobs[0].run_after == datetime(2026, 12, 14, 17, 0, tzinfo=UTC)
+
+
+def test_forced_failure_rolls_back_the_confirm(engine, factory, user, monkeypatch):
+    env = Env(factory, user, DENTIST)
+    env.send("Dentist next Tuesday 10:00, bring X-ray")
+    env.run()
+
+    def boom(*a, **k):
+        raise RuntimeError("forced")
+
+    monkeypatch.setattr("secondbrain.modules.capture.repo.save_from_capture", boom)
+    with pytest.raises(RuntimeError):
+        env.send("yes")
+    with engine.connect() as c:
+        assert c.execute(text("SELECT status FROM capture")).scalars().all() == [
+            "awaiting_confirmation"
+        ]
+    assert count(engine, "event") == 0 and count(engine, "reminder") == 0
+
+
+def test_saving_twice_is_idempotent(engine, factory, user):
+    env = Env(factory, user, DENTIST)
+    env.draft_and_yes()
+    with engine.connect() as c:
+        cid = c.execute(text("SELECT id FROM capture")).scalar_one()
+    with factory.begin() as s:
+        again = save_from_capture(s, cid, TZ, NOW)
+    assert [p.kind for p in again] == ["evening_before", "before"]
+    assert (count(engine, "event"), count(engine, "reminder")) == (1, 2)
+    assert count(engine, "job WHERE kind = 'send_reminder'") == 2
+
+
+def test_file_capture_links_the_document(engine, factory, user):
+    env = Env(factory, user, DENTIST)
+    env.draft_and_yes()
+    with engine.begin() as c:
+        cid, mid = c.execute(text("SELECT id, message_id FROM capture")).one()
+        doc = c.execute(
+            text(
+                "INSERT INTO document"
+                " (user_id, sha256, storage_key, size_bytes, mime, original_filename)"
+                " VALUES (:u, :h, :k, 1, 'application/pdf', 'letter.pdf') RETURNING id"
+            ),
+            {"u": user, "h": "a" * 64, "k": "k" * 8},
+        ).scalar_one()
+        c.execute(
+            text("INSERT INTO message_document (message_id, document_id) VALUES (:m, :d)"),
+            {"m": mid, "d": doc},
+        )
+        c.execute(text("DELETE FROM reminder"))
+        c.execute(text("DELETE FROM prep_item"))
+        c.execute(text("DELETE FROM event"))
+    with factory.begin() as s:
+        save_from_capture(s, cid, TZ, NOW)
+    with engine.connect() as c:
+        roles = c.execute(text("SELECT role FROM event_document")).scalars().all()
+    assert roles == ["source"]
+    view = SqlEventRepo(factory).load(_first_reminder(engine))
+    assert view is not None and view.file_name == "letter.pdf"
+
+
+def _first_reminder(engine):
+    with engine.connect() as c:
+        return c.execute(text("SELECT id FROM reminder ORDER BY remind_at LIMIT 1")).scalar_one()
+
+
+def test_send_handler_marks_sent_once(engine, factory, user):
+    env = Env(factory, user, DENTIST)
+    env.draft_and_yes()
+    rid = _first_reminder(engine)
+    sent = []
+    handler = SendReminderHandler(
+        SqlEventRepo(factory),
+        lambda m, t: sent.append(t),
+        TZ,
+        lambda: datetime(2026, 12, 14, 17, 0, 30, tzinfo=UTC),
+    )
+    handler({"reminder_id": str(rid)})
+    handler({"reminder_id": str(rid)})
+    assert sent == ["Tomorrow 10:00–11:00 Dentist · Praxis Weber\nBring: X-ray"]
+    with engine.connect() as c:
+        row = c.execute(
+            text("SELECT status, sent_at FROM reminder WHERE id = :i"), {"i": rid}
+        ).one()
+    assert row.status == "sent" and row.sent_at is not None
+
+
+def test_all_day_capture_saves_all_day_event_with_morning_reminder(engine, factory, user):
+    env = Env(factory, user, {**DENTIST, "title": None, "when": {"weekday": "tue"}})
+    reply = env.draft_and_yes()
+    assert reply == YES_REPLY
+    with engine.connect() as c:
+        ev = c.execute(text("SELECT title, all_day, ends_at FROM event")).one()
+        assert (ev.title, ev.all_day, ev.ends_at) == ("(untitled)", True, None)
+        times = c.execute(text("SELECT remind_at FROM reminder ORDER BY remind_at")).scalars()
+        assert list(times) == [
+            datetime(2026, 12, 14, 17, 0, tzinfo=UTC),
+            datetime(2026, 12, 15, 7, 0, tzinfo=UTC),
+        ]
+
+
+def test_prep_item_over_200_chars_is_cut_not_rejected(engine, factory, user):
+    env = Env(factory, user, {**DENTIST, "prep_items": ["y" * 300]})
+    env.draft_and_yes()
+    with engine.connect() as c:
+        assert c.execute(text("SELECT char_length(text) FROM prep_item")).scalar_one() == 200
+
+
+def test_backfill_is_idempotent_and_past_events_get_no_reminders(engine, factory, user):
+    env = Env(factory, user, DENTIST)
+    env.draft_and_yes()
+    with engine.begin() as c:  # as if confirmed before this feature existed
+        c.execute(text("DELETE FROM job WHERE kind = 'send_reminder'"))
+        c.execute(text("DELETE FROM reminder"))
+        c.execute(text("DELETE FROM prep_item"))
+        c.execute(text("DELETE FROM event"))
+    repo = SqlBackfillRepo(factory, TZ)
+    later = NOW + timedelta(days=30)  # the event is in the past now
+    assert run_backfill(repo, TZ, later, dry_run=True).render() == (
+        "events: 1, reminders: 0, skipped (no date): 0"
+    )
+    assert count(engine, "event") == 0
+    assert run_backfill(repo, TZ, later, dry_run=False).events == 1
+    assert run_backfill(repo, TZ, later, dry_run=False).events == 0
+    assert (count(engine, "event"), count(engine, "reminder")) == (1, 0)
+
+
+def _event_row(engine, user):
+    with engine.begin() as c:
+        mid = c.execute(
+            text(
+                "INSERT INTO channel_message (user_id, channel, direction, received_at)"
+                " VALUES (:u, 'simplex', 'in', now()) RETURNING id"
+            ),
+            {"u": user},
+        ).scalar_one()
+        cid = c.execute(
+            text(
+                "INSERT INTO capture (user_id, message_id, status) VALUES (:u, :m, 'confirmed')"
+                " RETURNING id"
+            ),
+            {"u": user, "m": mid},
+        ).scalar_one()
+        return c.execute(
+            text(
+                "INSERT INTO event (capture_id, user_id, title, starts_at)"
+                " VALUES (:c, :u, 't', now()) RETURNING id"
+            ),
+            {"c": cid, "u": user},
+        ).scalar_one(), cid
+
+
+def test_check_and_unique_constraints(engine, user):
+    event_id, capture_id = _event_row(engine, user)
+
+    def fails(sql, **params):
+        with pytest.raises(IntegrityError):
+            with engine.begin() as c:
+                c.execute(text(sql), params)
+
+    fails("UPDATE event SET status = 'bogus'")
+    fails(
+        "INSERT INTO event (capture_id, user_id, title, starts_at) VALUES (:c, :u, 't', now())",
+        c=capture_id,
+        u=user,
+    )
+    fails(
+        "INSERT INTO prep_item (event_id, text, sort_order) VALUES (:e, :t, 0)",
+        e=event_id,
+        t="x" * 201,
+    )
+    ins = "INSERT INTO reminder (event_id, remind_at, kind, status) VALUES (:e, now(), :k, :s)"
+    fails(ins, e=event_id, k="bogus", s="scheduled")
+    fails(ins, e=event_id, k="before", s="bogus")
+    with engine.begin() as c:
+        c.execute(text(ins), {"e": event_id, "k": "before", "s": "scheduled"})
+    fails(ins, e=event_id, k="before", s="scheduled")  # UNIQUE (event_id, kind)
+    fails(
+        "INSERT INTO event_document (event_id, document_id, role) VALUES (:e, :d, 'source')",
+        e=event_id,
+        d=uuid.uuid4(),  # no such document
+    )

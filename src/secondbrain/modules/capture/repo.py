@@ -30,6 +30,8 @@ from secondbrain.db.models import (
     MessageDocument,
 )
 from secondbrain.modules.capture import state
+from secondbrain.modules.events.plan import PlannedReminder
+from secondbrain.modules.events.repo import save_from_capture
 from secondbrain.modules.jobs.store import enqueue
 
 logger = logging.getLogger(__name__)
@@ -114,6 +116,9 @@ class CaptureTx(Protocol):
         correction_message_ids: Sequence[uuid.UUID],
         now: datetime,
     ) -> bool: ...
+    def save_event(
+        self, capture_id: uuid.UUID, timezone: str, now: datetime
+    ) -> list[PlannedReminder] | None: ...
     def record_execution(self, capture_id: uuid.UUID, run: Execution) -> None: ...
     def file_meta(self, message_id: uuid.UUID) -> FileMeta | None: ...
     def file_wait(self, message_id: uuid.UUID) -> bool: ...
@@ -413,6 +418,12 @@ class SqlCaptureTx:
             )
         )
         return res.rowcount == 1
+
+    def save_event(
+        self, capture_id: uuid.UUID, timezone: str, now: datetime
+    ) -> list[PlannedReminder] | None:
+        """The event, prep items, reminders and jobs of a confirmed capture: same transaction."""
+        return save_from_capture(self._s, capture_id, timezone, now)
 
     def record_execution(self, capture_id: uuid.UUID, run: Execution) -> None:
         self._s.add(

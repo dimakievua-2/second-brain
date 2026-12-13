@@ -254,7 +254,7 @@ def test_file_with_text_makes_a_card_with_the_file_line():
     assert env.repo.status(cap) == "awaiting_confirmation"
     assert env.replies.last == (
         "Draft: Dentist\nWhen: Tue 15 Dec, 10:00–11:00\nWhere: Praxis Weber\nBring: X-ray\n"
-        "File: brief 2026.pdf\n" + card.FOOTER
+        "File: brief 2026.pdf\nReminders: Mon 18:00, Tue 08:00\n" + card.FOOTER
     )
     messages = env.client.calls[0]
     assert prompt.DOC_SENTENCE in messages[0]["content"]
@@ -298,9 +298,9 @@ def test_caption_only_file_is_the_text_flow():
     plain.text("Dentist next Tuesday 10:00, bring X-ray")
     plain.run()
     assert env.client.calls == plain.client.calls
-    # the same card, plus the file line before the footer
+    # the same card, plus the file line before the reminders line
     assert env.replies.last == plain.replies.last.replace(
-        card.FOOTER, "File: scan.pdf\n" + card.FOOTER
+        "Reminders:", "File: scan.pdf\nReminders:"
     )
 
 

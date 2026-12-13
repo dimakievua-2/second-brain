@@ -48,7 +48,7 @@ def _start_background(app: FastAPI) -> None:
         from secondbrain.modules.capture.intake import CaptureIntake
         from secondbrain.modules.capture.repo import SqlCaptureRepo
 
-        capture = CaptureIntake(SqlCaptureRepo(factory))
+        capture = CaptureIntake(SqlCaptureRepo(factory), timezone=settings.app_timezone)
 
     simplex_runner = _build_simplex(settings, factory, files.status == "ok", capture)
     app.state.simplex_runner = simplex_runner
@@ -107,6 +107,9 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
     from secondbrain.modules.documents.pages import SqlPageRepo
     from secondbrain.modules.documents.repo import SqlDocumentRepo
     from secondbrain.modules.documents.tools import Tools
+    from secondbrain.modules.events.handler import KIND as REMINDER_KIND
+    from secondbrain.modules.events.handler import SendReminderHandler
+    from secondbrain.modules.events.repo import SqlEventRepo
     from secondbrain.modules.jobs.runner import JobRunner
     from secondbrain.modules.jobs.store import SqlJobStore
 
@@ -148,7 +151,13 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
         doc_max_chars=settings.capture_doc_max_chars,
         num_ctx=settings.ollama_num_ctx,
     )
-    registry = {KIND: handler.kind(), EXTRACT_KIND: extract.kind(), CAPTURE_KIND: capture.kind()}
+    reminders = SendReminderHandler(SqlEventRepo(factory), reply, settings.app_timezone)
+    registry = {
+        KIND: handler.kind(),
+        EXTRACT_KIND: extract.kind(),
+        CAPTURE_KIND: capture.kind(),
+        REMINDER_KIND: reminders.kind(),
+    }
 
     def housekeeping() -> None:
         sweep_inbox(settings.inbox_dir)

@@ -16,22 +16,33 @@ from datetime import UTC, datetime, timedelta
 from secondbrain.modules.capture import card, state
 from secondbrain.modules.capture.repo import CaptureRepo, CaptureRow, CaptureTx, repair_stuck
 from secondbrain.modules.capture.words import classify_reply
+from secondbrain.modules.events import texts
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_TIMEZONE = "Europe/Berlin"
 
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def apply_word(tx: CaptureTx, draft: CaptureRow, word: str, now: datetime) -> str | None:
-    """Yes/no on `draft`; the reply text, or None if the draft changed since the caller read it."""
+def apply_word(
+    tx: CaptureTx, draft: CaptureRow, word: str, now: datetime, timezone: str = DEFAULT_TIMEZONE
+) -> str | None:
+    """Yes/no on `draft`; the reply text, or None if the draft changed since the caller read it.
+
+    A yes that applies also writes the event, its prep items and reminders in this transaction;
+    an error there propagates, so the confirm is rolled back with it.
+    """
     outcome = state.word_outcome(word, draft.needs)  # type: ignore[arg-type]
     if outcome.status is None:
         return outcome.reply
-    if tx.transition(draft.id, outcome.status, (state.AWAITING,), now, revision=draft.revision):
-        return outcome.reply
-    return None
+    if not tx.transition(draft.id, outcome.status, (state.AWAITING,), now, revision=draft.revision):
+        return None
+    if outcome.status == state.CONFIRMED:
+        return texts.saved_reply(tx.save_event(draft.id, timezone, now), timezone)
+    return outcome.reply
 
 
 def queue_file_capture(
@@ -50,9 +61,15 @@ def queue_file_capture(
 
 
 class CaptureIntake:
-    def __init__(self, repo: CaptureRepo, now: Callable[[], datetime] = utcnow) -> None:
+    def __init__(
+        self,
+        repo: CaptureRepo,
+        now: Callable[[], datetime] = utcnow,
+        timezone: str = DEFAULT_TIMEZONE,
+    ) -> None:
         self._repo = repo
         self._now = now
+        self._tz = timezone
 
     def on_text(
         self, user_id: uuid.UUID, external_id: str, text: str | None, received_at: datetime
@@ -71,7 +88,7 @@ class CaptureIntake:
             draft = tx.open_draft(user_id)
             word = classify_reply(text)
             if draft is not None and word is not None and not pending:
-                reply = apply_word(tx, draft, word, now)
+                reply = apply_word(tx, draft, word, now, self._tz)
                 if reply is not None:
                     logger.info("capture: %s applied to draft %s", word, draft.id)
                     return reply

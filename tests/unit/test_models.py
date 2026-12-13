@@ -16,10 +16,17 @@ def test_every_table_has_uuidv7_id():
         "message_document",
         "capture",
         "ai_execution",
+        "event",
+        "prep_item",
+        "event_document",
+        "reminder",
     }
     for table in Base.metadata.tables.values():
         if table.name == "message_document":  # link table: composite key, no id
             assert [c.name for c in table.primary_key.columns] == ["message_id", "document_id"]
+            continue
+        if table.name == "event_document":
+            assert [c.name for c in table.primary_key.columns] == ["event_id", "document_id"]
             continue
         col = table.c.id
         assert isinstance(col.type, UUID)

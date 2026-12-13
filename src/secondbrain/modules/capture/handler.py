@@ -39,6 +39,7 @@ from secondbrain.modules.capture.repo import (
     repair_stuck,
 )
 from secondbrain.modules.capture.words import classify_reply
+from secondbrain.modules.events.plan import plan_reminders
 from secondbrain.modules.jobs.registry import JobContinue, JobError, JobKind, PermanentJobError
 from secondbrain.modules.jobs.store import JobRecord
 
@@ -145,7 +146,7 @@ class ExtractHandler:
             draft_file: FileMeta | None = None
             if draft is not None and word is not None:
                 # A bare yes/no that waited behind earlier work: apply it in order, no model.
-                said = apply_word(tx, draft, word, self._now()) or card.REPLY_CLOSED
+                said = apply_word(tx, draft, word, self._now(), self._tz) or card.REPLY_CLOSED
                 tx.transition(capture_id, state.IGNORED, (state.EXTRACTING,), self._now())
                 logger.info("capture %s: %s applied to draft %s", capture_id, word, draft.id)
             else:
@@ -338,6 +339,7 @@ class ExtractHandler:
             resolved, needs = self._resolve(extraction, cap.received_at)
             starts, ends, all_day = self._times(resolved)
             data = extraction.model_dump(mode="json")
+            planned = plan_reminders(starts, all_day, self._tz, now) if starts is not None else None
 
             if action is state.Action.UPDATE:
                 assert draft is not None
@@ -363,6 +365,8 @@ class ExtractHandler:
                     needs,
                     updated=True,
                     file_name=draft_file.name if draft_file else None,
+                    reminders=planned,
+                    timezone=self._tz,
                 )
 
             # CREATE (possibly replacing the open draft)
@@ -395,6 +399,8 @@ class ExtractHandler:
                 else None,
                 was_superseded=dropped,
                 file_name=cap_file.name if cap_file else None,
+                reminders=planned,
+                timezone=self._tz,
             )
 
     # ---- failure hook ----------------------------------------------------------------------

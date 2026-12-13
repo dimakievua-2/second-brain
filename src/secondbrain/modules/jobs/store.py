@@ -17,9 +17,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from secondbrain.db.models import Job
 
 # Lower runs first; kinds not listed run last. The owner waits for a draft card (`ai_extract`);
-# a new file must not wait behind a long OCR job.
-KIND_PRIORITY: dict[str, int] = {"ai_extract": 0, "ingest_file": 1, "extract_text": 2}
-UNKNOWN_KIND_PRIORITY = 3
+# a new file must not wait behind a long OCR job. A due reminder goes before everything.
+KIND_PRIORITY: dict[str, int] = {
+    "send_reminder": 0,
+    "ai_extract": 1,
+    "ingest_file": 2,
+    "extract_text": 3,
+}
+UNKNOWN_KIND_PRIORITY = 4
 
 
 def kind_priority(kind: str) -> int:
@@ -45,9 +50,13 @@ class JobStore(Protocol):
     def recover_stale(self, now: datetime, older_than: timedelta) -> int: ...
 
 
-def enqueue(session: Session, kind: str, payload: dict[str, Any]) -> uuid.UUID:
+def enqueue(
+    session: Session, kind: str, payload: dict[str, Any], *, run_after: datetime | None = None
+) -> uuid.UUID:
     """Add a pending job inside the caller's transaction. Payloads carry ids only."""
     job = Job(kind=kind, payload=payload)
+    if run_after is not None:
+        job.run_after = run_after
     session.add(job)
     session.flush()
     return job.id

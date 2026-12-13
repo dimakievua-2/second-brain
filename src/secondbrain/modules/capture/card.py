@@ -5,14 +5,17 @@ Dates are formatted here from the resolver's result: English abbreviations (no l
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime
 
 from secondbrain.modules.ai.schema import Extraction
 from secondbrain.modules.ai.when import ResolvedWhen
+from secondbrain.modules.events import texts as events_texts
+from secondbrain.modules.events.plan import PlannedReminder
 
 REPLY_READING = "Got it, reading…"
 REPLY_ACK = "Got it ✓"
-REPLY_SAVED = "Saved ✓ It will go to your calendar once that part is built."
+REPLY_SAVED = "Saved ✓"  # the base; `events.texts.saved_reply` adds the reminder times
 REPLY_DROPPED = "Dropped."
 REPLY_NO_DRAFT = "There is no open draft."
 REPLY_QUESTION = "Questions come later (M5)."
@@ -56,6 +59,8 @@ def render_card(
     superseded_title: str | None = None,
     was_superseded: bool = False,
     file_name: str | None = None,
+    reminders: Sequence[PlannedReminder] | None = None,
+    timezone: str = "Europe/Berlin",
 ) -> str:
     """The card text. `needs` set (or no `resolved`) replaces the When line by the one question."""
     uncertain = set(extraction.uncertain_fields)
@@ -77,6 +82,8 @@ def render_card(
         lines.append(mark(f"Bring: {', '.join(items)}", "prep_items"))
     if file_name and file_name.strip():
         lines.append(f"File: {_one_line(file_name)[:FILE_NAME_MAX]}")
+    if reminders is not None and needs is None and resolved is not None:
+        lines.append(events_texts.card_line(reminders, timezone))
     lines.append(FOOTER)
     if was_superseded:
         if superseded_title:

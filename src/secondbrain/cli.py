@@ -6,6 +6,7 @@
 `doc-text <id> [--page N]`.
 `ai-bench --models a,b [--repeat N] [--show-failures] < messages.jsonl`: compares local models.
 `capture-stats [--since YYYY-MM-DD]`: counts of drafts by outcome and median time to card.
+`events-backfill [--dry-run]`: events and reminders for confirmed captures without one (counts).
 
 The pairing link is printed to the terminal only (with a QR code). It is never logged.
 """
@@ -29,6 +30,7 @@ from secondbrain.modules.documents.pages import PageRepo
 from secondbrain.modules.documents.repo import DocumentRepo
 from secondbrain.modules.documents.service import VerifyResult, verify_documents
 from secondbrain.modules.documents.store import FileStore
+from secondbrain.modules.events.backfill import BackfillRepo
 
 PAIRING_TTL = timedelta(minutes=10)
 POLL_SECONDS = 1.0
@@ -258,6 +260,38 @@ def _stats_rows(since: datetime | None) -> list:
     return fetch_rows(sessionmaker(get_engine(), expire_on_commit=False), since)
 
 
+def events_backfill(
+    repo: BackfillRepo,
+    timezone: str,
+    *,
+    dry_run: bool,
+    out: TextIO,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> int:
+    """Event rows (and reminders) for confirmed captures that have none. Counts only; 1 on error."""
+    from secondbrain.modules.events.backfill import run_backfill
+
+    try:
+        result = run_backfill(repo, timezone, now(), dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001 - class name only, the message may hold text
+        print(f"backfill failed ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    print(("dry run, nothing written. " if dry_run else "") + result.render(), file=out)
+    return 0
+
+
+def _backfill_from_settings(dry_run: bool) -> int:
+    from sqlalchemy.orm import sessionmaker
+
+    from secondbrain.config import load_settings
+    from secondbrain.db.session import get_engine
+    from secondbrain.modules.events.repo import SqlBackfillRepo
+
+    tz = load_settings().app_timezone
+    repo = SqlBackfillRepo(sessionmaker(get_engine(), expire_on_commit=False), tz)
+    return events_backfill(repo, tz, dry_run=dry_run, out=sys.stdout)
+
+
 def _ollama_client() -> OllamaClient:
     from secondbrain.config import load_settings
 
@@ -271,6 +305,8 @@ def main(
     ai_client: OllamaClient | None = None,
     stdin: TextIO | None = None,
     stats_rows: Callable[[datetime | None], list] | None = None,
+    backfill_repo: BackfillRepo | None = None,
+    backfill_tz: str = "Europe/Berlin",
 ) -> int:
     parser = argparse.ArgumentParser(prog="secondbrain.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -300,7 +336,13 @@ def main(
     )
     cstats = sub.add_parser("capture-stats", help="how the text capture flow performed")
     cstats.add_argument("--since", help="only messages from this date (YYYY-MM-DD, Berlin time)")
+    backfill = sub.add_parser("events-backfill", help="events for confirmed captures without one")
+    backfill.add_argument("--dry-run", action="store_true", help="count only, write nothing")
     args = parser.parse_args(argv)
+    if args.command == "events-backfill":
+        if backfill_repo is not None:
+            return events_backfill(backfill_repo, backfill_tz, dry_run=args.dry_run, out=sys.stdout)
+        return _backfill_from_settings(args.dry_run)
     if args.command == "capture-stats":
         return capture_stats(stats_rows or _stats_rows, args.since, out=sys.stdout)
     if args.command == "ai-bench":
