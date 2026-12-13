@@ -11,6 +11,7 @@ from secondbrain.modules.ai.ollama import ChatResult
 from secondbrain.modules.ai.schema import Extraction
 from secondbrain.modules.capture.intake import queue_file_capture
 from secondbrain.modules.capture.repo import CaptureRow, Execution, FileMeta
+from secondbrain.modules.events.plan import plan_reminders
 
 T0 = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)  # a Thursday
 
@@ -30,6 +31,8 @@ class FakeRepo:
         self.files: dict[uuid.UUID, FileMeta] = {}  # file messages
         self.waits: set[uuid.UUID] = set()  # file messages whose text is still coming
         self.pages: dict[uuid.UUID, list[str]] = {}  # ready document text per message
+        self.events: dict[uuid.UUID, list] = {}  # capture id -> planned reminders (one per event)
+        self.save_calls: list[uuid.UUID] = []
 
     def add_file(
         self,
@@ -193,6 +196,17 @@ class FakeTx:
         self.r.starts[capture_id] = (starts_at, ends_at, all_day)
         self.r.updated[capture_id] = now
         return True
+
+    def save_event(self, capture_id, timezone, now):
+        self.r.save_calls.append(capture_id)
+        if capture_id in self.r.events:
+            return list(self.r.events[capture_id])
+        start = self.r.starts.get(capture_id)
+        if start is None or start[0] is None:
+            return None
+        planned = plan_reminders(start[0], start[2], timezone, now)
+        self.r.events[capture_id] = planned
+        return planned
 
     def record_execution(self, capture_id, run):
         self.r.runs.append((capture_id, run))

@@ -145,7 +145,7 @@ def test_state_machine_end_to_end(factory, engine, user):
     assert env.send("yes") == card.REPLY_ACK  # waits behind the correction
     env.run()
     texts = [t for _, t in env.replies.sent]
-    assert texts[-2].startswith("Draft (updated)") and texts[-1] == card.REPLY_SAVED
+    assert texts[-2].startswith("Draft (updated)") and texts[-1].startswith(card.REPLY_SAVED)
     with engine.connect() as c:
         row = c.execute(
             text(

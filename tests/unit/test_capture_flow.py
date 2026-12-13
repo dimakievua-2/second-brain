@@ -25,6 +25,7 @@ from secondbrain.modules.jobs.store import JobRecord
 USER = uuid.uuid4()
 CORRECT_11 = {**DENTIST, "intent": "correction", "when": {"weekday": "tue", "time": "11:00"}}
 NO_DATE = {"intent": "new_event", "title": "Meeting with Anna"}
+SAVED_DENTIST = "Saved ✓ Reminders: Mon 14 Dec 18:00, Tue 15 Dec 08:00."
 
 
 class Env:
@@ -72,7 +73,7 @@ def test_new_event_makes_a_card():
     env.run()
     assert env.replies.last == (
         "Draft: Dentist\nWhen: Tue 15 Dec, 10:00–11:00\nWhere: Praxis Weber\nBring: X-ray\n"
-        + card.FOOTER
+        "Reminders: Mon 18:00, Tue 08:00\n" + card.FOOTER
     )
     cap = env.repo.last_capture()
     assert (cap.status, cap.revision) == ("awaiting_confirmation", 0)
@@ -92,9 +93,10 @@ def test_all_day_draft():
 def test_yes_confirms_without_model():
     env = with_draft()
     calls = len(env.client.calls)
-    assert env.send("Yes!") == card.REPLY_SAVED
+    assert env.send("Yes!") == SAVED_DENTIST
     assert len(env.client.calls) == calls and not env.repo.jobs
     assert env.repo.by_status("confirmed")
+    assert len(env.repo.events) == 1  # exactly one event, written in the same tx
 
 
 def test_no_rejects():
@@ -139,7 +141,7 @@ def test_correction_then_immediate_yes_confirms_the_corrected_revision():
     assert len(env.repo.by_status("awaiting_confirmation")) == 1  # still the old revision
     env.run()
     texts = [t for _, t in env.replies.sent]
-    assert texts[-2].startswith("Draft (updated)") and texts[-1] == card.REPLY_SAVED
+    assert texts[-2].startswith("Draft (updated)") and texts[-1].startswith(card.REPLY_SAVED)
     assert card.REPLY_CLOSED not in texts
     confirmed = env.repo.by_status("confirmed")
     assert len(confirmed) == 1 and confirmed[0].revision == 1
@@ -164,7 +166,7 @@ def test_yes_waits_for_an_earlier_correction_that_is_being_retried():
     env.handler(p2)
     confirmed = env.repo.by_status("confirmed")
     assert len(confirmed) == 1 and confirmed[0].revision == 1
-    assert env.replies.last == card.REPLY_SAVED
+    assert env.replies.last.startswith(card.REPLY_SAVED)
 
 
 def test_fast_path_falls_back_to_the_queue_if_the_draft_moved():
@@ -228,7 +230,7 @@ def test_stale_draft_is_superseded_by_the_next_message():
 def test_six_day_old_draft_is_still_open():
     env = with_draft()
     env.now = T0 + timedelta(days=6)
-    assert env.send("yes") == card.REPLY_SAVED
+    assert env.send("yes").startswith(card.REPLY_SAVED)
 
 
 def test_redelivery_is_ignored():
@@ -251,7 +253,7 @@ def test_needs_question_then_answer():
     _, answered = env.say("Tue 10:00")
     assert answered.startswith("Draft (updated): Meeting with Anna\nWhen: Tue 15 Dec, 10:00–11:00")
     assert env.repo.by_status("awaiting_confirmation")[0].needs is None
-    assert env.send("ok") == card.REPLY_SAVED
+    assert env.send("ok").startswith(card.REPLY_SAVED)
 
 
 def test_new_event_replaces_the_open_draft():
@@ -372,7 +374,7 @@ def test_failure_leaves_the_open_draft_alone():
         env.run()
     env.handler.on_final_failure(JobRecord(uuid.uuid4(), "ai_extract", payload, 1))
     assert len(env.repo.by_status("awaiting_confirmation")) == 1
-    assert env.send("yes") == card.REPLY_SAVED
+    assert env.send("yes").startswith(card.REPLY_SAVED)
 
 
 def test_finished_job_run_again_does_nothing():
@@ -439,7 +441,7 @@ def test_fast_path_works_again_after_a_stuck_capture():
     env = with_draft()
     env.send("make it 11")
     env.repo.live.clear()  # the correction's job is gone
-    assert env.send("yes") == card.REPLY_SAVED
+    assert env.send("yes").startswith(card.REPLY_SAVED)
     assert len(env.repo.by_status("failed")) == 1
     assert len(env.repo.by_status("confirmed")) == 1
     assert env.repo.by_status("failed")[0].id not in env.repo.live

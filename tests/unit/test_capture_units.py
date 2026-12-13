@@ -193,9 +193,15 @@ def test_correction_messages_shape():
 
 
 def test_kind_priority_order():
-    assert KIND_PRIORITY == {"ai_extract": 0, "ingest_file": 1, "extract_text": 2}
+    assert KIND_PRIORITY == {
+        "send_reminder": 0,
+        "ai_extract": 1,
+        "ingest_file": 2,
+        "extract_text": 3,
+    }
     assert (
-        kind_priority("ai_extract")
+        kind_priority("send_reminder")
+        < kind_priority("ai_extract")
         < kind_priority("ingest_file")
         < kind_priority("extract_text")
         < kind_priority("unknown")

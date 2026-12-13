@@ -52,10 +52,21 @@ def test_offline_sql(monkeypatch):
         "ck_capture_status_valid",
         "ix_capture_user_id_status_created_at",
         "ck_ai_execution_error_valid",
+        "CREATE TABLE event ",
+        "CREATE TABLE prep_item",
+        "CREATE TABLE event_document",
+        "CREATE TABLE reminder",
+        "uq_event_capture_id",
+        "uq_reminder_event_id",
+        "ck_prep_item_text_len",
+        "ck_reminder_kind_valid",
+        "ck_reminder_status_valid",
+        "ix_reminder_status_remind_at",
+        "ix_event_user_id_starts_at",
     ):
         assert needle in sql, needle
     assert "card_message_id" not in sql
 
 
 def test_single_head():
-    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0006_capture"]
+    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0007_events"]

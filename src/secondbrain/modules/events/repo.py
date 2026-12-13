@@ -1,0 +1,225 @@
+"""Storage for events and reminders. Text is read here and never logged (ids and counts only)."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import exists, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session, sessionmaker
+
+from secondbrain.db.models import (
+    Capture,
+    Document,
+    Event,
+    EventDocument,
+    MessageDocument,
+    PrepItem,
+    Reminder,
+)
+from secondbrain.db.models.event import PREP_TEXT_MAX
+from secondbrain.modules.events.plan import PlannedReminder, plan_reminders
+from secondbrain.modules.events.texts import UNTITLED
+from secondbrain.modules.jobs.store import enqueue
+
+logger = logging.getLogger(__name__)
+
+KIND = "send_reminder"
+
+
+def _text(value: Any) -> str | None:  # noqa: ANN401
+    """A stripped non-empty string, else None (the stored extraction is read tolerantly)."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _prep_texts(value: Any) -> list[str]:  # noqa: ANN401
+    if not isinstance(value, list):
+        return []
+    items = (_text(v) for v in value)
+    return [i[:PREP_TEXT_MAX] for i in items if i]
+
+
+def save_from_capture(
+    session: Session, capture_id: uuid.UUID, timezone: str, now: datetime
+) -> list[PlannedReminder] | None:
+    """Write the event of a confirmed capture, its prep items, document link, reminders and jobs.
+
+    Runs in the caller's transaction (no commit); an error propagates so the caller rolls back.
+    Idempotent: when the capture already has an event nothing changes, and its scheduled
+    reminders are returned. `None` = no event (the capture has no start).
+    """
+    cap = session.get(Capture, capture_id)
+    if cap is None or cap.starts_at is None:
+        logger.warning("capture %s: no start, no event", capture_id)
+        return None
+    ext = cap.extraction if isinstance(cap.extraction, dict) else {}
+    event_id = session.scalar(
+        pg_insert(Event)
+        .values(
+            capture_id=cap.id,
+            user_id=cap.user_id,
+            title=_text(ext.get("title")) or UNTITLED,
+            starts_at=cap.starts_at,
+            ends_at=cap.ends_at,
+            all_day=cap.all_day,
+            location=_text(ext.get("location")),
+            organisation=_text(ext.get("organisation")),
+            created_at=now,
+            updated_at=now,
+        )
+        .on_conflict_do_nothing(index_elements=["capture_id"])
+        .returning(Event.id)
+    )
+    if event_id is None:
+        existing = session.scalars(
+            select(Reminder)
+            .join(Event, Event.id == Reminder.event_id)
+            .where(Event.capture_id == cap.id, Reminder.status == "scheduled")
+            .order_by(Reminder.remind_at)
+        ).all()
+        return [PlannedReminder(r.kind, r.remind_at) for r in existing]
+
+    for order, item in enumerate(_prep_texts(ext.get("prep_items"))):
+        session.add(
+            PrepItem(event_id=event_id, text=item, sort_order=order, created_at=now, updated_at=now)
+        )
+    doc_ids = session.scalars(
+        select(MessageDocument.document_id)
+        .join(Document, Document.id == MessageDocument.document_id)
+        .where(MessageDocument.message_id == cap.message_id, Document.deleted_at.is_(None))
+    ).all()
+    for doc_id in doc_ids:
+        session.add(EventDocument(event_id=event_id, document_id=doc_id, role="source"))
+
+    planned = plan_reminders(cap.starts_at, cap.all_day, timezone, now)
+    for p in planned:
+        row = Reminder(
+            event_id=event_id, remind_at=p.remind_at, kind=p.kind, created_at=now, updated_at=now
+        )
+        session.add(row)
+        session.flush()
+        enqueue(session, KIND, {"reminder_id": str(row.id)}, run_after=p.remind_at)
+    session.flush()
+    logger.info("capture %s: event %s saved, %d reminder(s)", cap.id, event_id, len(planned))
+    return planned
+
+
+# ---- sending ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReminderView:
+    reminder_id: uuid.UUID
+    status: str
+    kind: str
+    remind_at: datetime
+    event_status: str
+    event_deleted: bool
+    message_id: uuid.UUID  # the capture's message: where the reply goes
+    starts_at: datetime
+    ends_at: datetime | None
+    all_day: bool
+    title: str
+    location: str | None
+    organisation: str | None
+    prep_items: tuple[str, ...]  # not done yet, in order
+    file_name: str | None
+
+
+class SqlEventRepo:
+    def __init__(self, factory: sessionmaker[Session]) -> None:
+        self._sf = factory
+
+    def load(self, reminder_id: uuid.UUID) -> ReminderView | None:
+        with self._sf() as s:
+            row = s.execute(
+                select(Reminder, Event, Capture.message_id)
+                .join(Event, Event.id == Reminder.event_id)
+                .join(Capture, Capture.id == Event.capture_id)
+                .where(Reminder.id == reminder_id)
+            ).first()
+            if row is None:
+                return None
+            rem, ev, message_id = row
+            items = s.scalars(
+                select(PrepItem.text)
+                .where(PrepItem.event_id == ev.id, PrepItem.done.is_(False))
+                .order_by(PrepItem.sort_order)
+            ).all()
+            file_name = s.scalar(
+                select(Document.original_filename)
+                .join(EventDocument, EventDocument.document_id == Document.id)
+                .where(EventDocument.event_id == ev.id, Document.deleted_at.is_(None))
+                .order_by(EventDocument.created_at, Document.id)
+                .limit(1)
+            )
+            return ReminderView(
+                reminder_id=rem.id,
+                status=rem.status,
+                kind=rem.kind,
+                remind_at=rem.remind_at,
+                event_status=ev.status,
+                event_deleted=ev.deleted_at is not None,
+                message_id=message_id,
+                starts_at=ev.starts_at,
+                ends_at=ev.ends_at,
+                all_day=ev.all_day,
+                title=ev.title,
+                location=ev.location,
+                organisation=ev.organisation,
+                prep_items=tuple(items),
+                file_name=file_name,
+            )
+
+    def claim(self, reminder_id: uuid.UUID, to: str, now: datetime) -> bool:
+        """`scheduled` -> `to` (conditional); True when this call changed the row."""
+        with self._sf.begin() as s:
+            res = s.execute(
+                update(Reminder)
+                .where(Reminder.id == reminder_id, Reminder.status == "scheduled")
+                .values(
+                    status=to,
+                    updated_at=now,
+                    sent_at=now if to in ("sent", "late") else None,
+                )
+            )
+            return res.rowcount == 1
+
+
+# ---- backfill --------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BackfillCapture:
+    id: uuid.UUID
+    starts_at: datetime | None
+    all_day: bool
+
+
+class SqlBackfillRepo:
+    def __init__(self, factory: sessionmaker[Session], timezone: str) -> None:
+        self._sf = factory
+        self._tz = timezone
+
+    def captures_without_event(self) -> list[BackfillCapture]:
+        with self._sf() as s:
+            rows = s.execute(
+                select(Capture.id, Capture.starts_at, Capture.all_day)
+                .where(
+                    Capture.status == "confirmed",
+                    Capture.deleted_at.is_(None),
+                    ~exists().where(Event.capture_id == Capture.id),
+                )
+                .order_by(Capture.created_at, Capture.id)
+            ).all()
+            return [BackfillCapture(*r) for r in rows]
+
+    def save(self, capture_id: uuid.UUID, now: datetime) -> list[PlannedReminder] | None:
+        with self._sf.begin() as s:
+            return save_from_capture(s, capture_id, self._tz, now)
