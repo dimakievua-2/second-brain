@@ -40,6 +40,9 @@ from secondbrain.modules.capture.repo import (
 )
 from secondbrain.modules.capture.words import classify_reply
 from secondbrain.modules.events.plan import plan_reminders
+from secondbrain.modules.events.query import bounds_utc, question_range
+from secondbrain.modules.events.repo import AGENDA_LIMIT
+from secondbrain.modules.events.texts import agenda_text
 from secondbrain.modules.jobs.registry import JobContinue, JobError, JobKind, PermanentJobError
 from secondbrain.modules.jobs.store import JobRecord
 
@@ -321,12 +324,27 @@ class ExtractHandler:
 
             plain = {
                 state.Action.NO_DRAFT: card.REPLY_NO_DRAFT,
-                state.Action.QUESTION: card.REPLY_QUESTION,
                 state.Action.NOTED: card.REPLY_NOTED,
             }
             if action in plain:
                 tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
                 return None if cap_file is not None else plain[action]
+
+            if action is state.Action.QUESTION:
+                # Answered from the saved events in this transaction (read-only; Python builds the
+                # text). A DB error raises and the job retries: the capture is still `extracting`.
+                tx.transition(cap.id, state.IGNORED, (state.EXTRACTING,), now)
+                if cap_file is not None:
+                    return None
+                if draft is not None:
+                    # Correction mode copies the draft's `when`: the range would be wrong.
+                    return card.REPLY_QUESTION_OPEN_DRAFT
+                rng = question_range(extraction.when, cap.received_at, self._tz)
+                start_utc, end_utc = bounds_utc(rng, self._tz)
+                items, total = tx.list_agenda(cap.user_id, start_utc, end_utc, AGENDA_LIMIT)
+                more = max(total - len(items), 0)
+                logger.info("capture %s: agenda events=%d more=%d", cap.id, len(items), more)
+                return agenda_text(rng, items, more, self._tz)
 
             if action is state.Action.UPDATE and draft is not None:
                 try:

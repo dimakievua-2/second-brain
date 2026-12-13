@@ -97,6 +97,22 @@ EXAMPLES: list[tuple[str, dict]] = [
     ),
 ]
 
+# Text mode only (not the correction or document prompts); invented.
+QUESTION_EXAMPLES: list[tuple[str, dict]] = [
+    (
+        "Was habe ich nächste Woche?",
+        {"intent": "question", "when_text": "nächste Woche", "when": {"week_offset": 1}},
+    ),
+    (
+        "Що в мене завтра?",
+        {"intent": "question", "when_text": "завтра", "when": {"day_offset": 1}},
+    ),
+    (
+        "What's planned this week?",
+        {"intent": "question", "when_text": "this week", "when": {"week_offset": 0}},
+    ),
+]
+
 CORRECTION_SYSTEM = (
     "A draft exists. The user message lists the original text and the corrections so far. "
     "If the last correction changes or answers that draft, return the FULL updated extraction "
@@ -201,6 +217,8 @@ def build_messages(
     _shots(messages, EXAMPLES)
     if document:
         _shots(messages, [DOC_EXAMPLE])
+    else:
+        _shots(messages, QUESTION_EXAMPLES)
     messages.append({"role": "user", "content": text})
     return messages
 

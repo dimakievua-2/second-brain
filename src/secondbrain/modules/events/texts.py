@@ -7,9 +7,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from secondbrain.modules.events.plan import EVENING_BEFORE, PlannedReminder
+from secondbrain.modules.events.query import MONTHS, WEEKDAYS, AgendaItem, Range, day_label
 
-WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 FILE_NAME_MAX = 40
 UNTITLED = "(untitled)"
 
@@ -45,6 +44,44 @@ def saved_reply(planned: Sequence[PlannedReminder] | None, timezone: str) -> str
         t = p.remind_at.astimezone(zone)
         parts.append(f"{WEEKDAYS[t.weekday()]} {t.day} {MONTHS[t.month - 1]} {t:%H:%M}")
     return f"{SAVED} Reminders: " + ", ".join(parts) + "."
+
+
+def _agenda_when(item: AgendaItem, zone: ZoneInfo) -> str:
+    start = item.starts_at.astimezone(zone)
+    if item.all_day:
+        return f"{day_label(start.date())} (all day)"
+    head = f"{day_label(start.date())} {start:%H:%M}"
+    if item.ends_at is not None:
+        end = item.ends_at.astimezone(zone)
+        if end > start:
+            if end.date() == start.date():
+                return f"{head}–{end:%H:%M}"
+            return f"{head} – {day_label(end.date())} {end:%H:%M}"
+    return head
+
+
+def agenda_text(rng: Range, items: Sequence[AgendaItem], more: int, timezone: str) -> str:
+    """The answer to "what's planned": a header, then one block per event (Python values only)."""
+    if not items:
+        return f"Nothing planned {rng.phrase}."
+    zone = ZoneInfo(timezone)
+    lines = [f"{rng.label}:"]
+    for item in items:
+        what = _one_line(item.title) or UNTITLED
+        place = next(
+            (_one_line(v) for v in (item.location, item.organisation) if v and v.strip()), None
+        )
+        if place:
+            what = f"{what} · {place}"
+        lines.append(f"{_agenda_when(item, zone)} {what}")
+        things = [_one_line(i) for i in item.prep_items if i and i.strip()]
+        if things:
+            lines.append("  Bring: " + ", ".join(things))
+        if item.file_name and item.file_name.strip():
+            lines.append(f"  File: {_one_line(item.file_name)[:FILE_NAME_MAX]}")
+    if more > 0:
+        lines.append(f"…and {more} more.")
+    return "\n".join(lines)
 
 
 def reminder_text(

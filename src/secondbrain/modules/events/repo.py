@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import exists, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -23,6 +23,7 @@ from secondbrain.db.models import (
 )
 from secondbrain.db.models.event import PREP_TEXT_MAX
 from secondbrain.modules.events.plan import PlannedReminder, plan_reminders
+from secondbrain.modules.events.query import AgendaItem
 from secondbrain.modules.events.texts import UNTITLED
 from secondbrain.modules.jobs.store import enqueue
 
@@ -108,6 +109,71 @@ def save_from_capture(
     session.flush()
     logger.info("capture %s: event %s saved, %d reminder(s)", cap.id, event_id, len(planned))
     return planned
+
+
+# ---- agenda (read-only) ----------------------------------------------------------------------
+
+AGENDA_LIMIT = 15
+
+
+def list_agenda(
+    session: Session,
+    user_id: uuid.UUID,
+    start_utc: datetime,
+    end_utc: datetime,
+    limit: int = AGENDA_LIMIT,
+) -> tuple[list[AgendaItem], int]:
+    """Confirmed events overlapping `[start_utc, end_utc)`, first `limit`, and the total count.
+
+    An event without an end counts as a point at its start; one that ends exactly at the start of
+    the range is out. All-day events fall out of the same test (start = local midnight).
+    """
+    overlap = and_(
+        Event.user_id == user_id,
+        Event.status == "confirmed",
+        Event.deleted_at.is_(None),
+        Event.starts_at < end_utc,
+        or_(
+            Event.starts_at >= start_utc, func.coalesce(Event.ends_at, Event.starts_at) > start_utc
+        ),
+    )
+    total = session.scalar(select(func.count()).select_from(Event).where(overlap)) or 0
+    events = session.scalars(
+        select(Event).where(overlap).order_by(Event.starts_at, Event.id).limit(limit)
+    ).all()
+    if not events:
+        return [], total
+    ids = [e.id for e in events]
+    prep: dict[uuid.UUID, list[str]] = {}
+    for event_id, text in session.execute(
+        select(PrepItem.event_id, PrepItem.text)
+        .where(PrepItem.event_id.in_(ids), PrepItem.done.is_(False))
+        .order_by(PrepItem.sort_order)
+    ):
+        prep.setdefault(event_id, []).append(text)
+    files: dict[uuid.UUID, str] = {}
+    for event_id, name in session.execute(
+        select(EventDocument.event_id, Document.original_filename)
+        .join(Document, Document.id == EventDocument.document_id)
+        .where(EventDocument.event_id.in_(ids), Document.deleted_at.is_(None))
+        .order_by(EventDocument.created_at, Document.id)
+    ):
+        if name and event_id not in files:
+            files[event_id] = name
+    items = [
+        AgendaItem(
+            starts_at=e.starts_at,
+            ends_at=e.ends_at,
+            all_day=e.all_day,
+            title=e.title,
+            location=e.location,
+            organisation=e.organisation,
+            prep_items=tuple(prep.get(e.id, [])),
+            file_name=files.get(e.id),
+        )
+        for e in events
+    ]
+    return items, total
 
 
 # ---- sending ---------------------------------------------------------------------------------

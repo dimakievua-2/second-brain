@@ -18,7 +18,9 @@ REPLY_ACK = "Got it ✓"
 REPLY_SAVED = "Saved ✓"  # the base; `events.texts.saved_reply` adds the reminder times
 REPLY_DROPPED = "Dropped."
 REPLY_NO_DRAFT = "There is no open draft."
-REPLY_QUESTION = "Questions come later (M5)."
+REPLY_QUESTION_OPEN_DRAFT = (
+    "Please answer the open card first (yes / no / a correction), then ask again."
+)
 REPLY_NOTED = "Noted."
 REPLY_CLOSED = "That draft was already closed, so nothing changed."
 REPLY_FAILED = "Sorry, I could not read that. Please send it again."
