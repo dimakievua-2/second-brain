@@ -33,6 +33,8 @@ class FakeRepo:
         self.pages: dict[uuid.UUID, list[str]] = {}  # ready document text per message
         self.events: dict[uuid.UUID, list] = {}  # capture id -> planned reminders (one per event)
         self.save_calls: list[uuid.UUID] = []
+        self.agenda: list = []  # AgendaItem rows the fake "database" returns for any range
+        self.agenda_calls: list[tuple] = []
 
     def add_file(
         self,
@@ -207,6 +209,10 @@ class FakeTx:
         planned = plan_reminders(start[0], start[2], timezone, now)
         self.r.events[capture_id] = planned
         return planned
+
+    def list_agenda(self, user_id, start_utc, end_utc, limit):
+        self.r.agenda_calls.append((user_id, start_utc, end_utc, limit))
+        return list(self.r.agenda[:limit]), len(self.r.agenda)
 
     def record_execution(self, capture_id, run):
         self.r.runs.append((capture_id, run))

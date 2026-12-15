@@ -149,7 +149,7 @@ def test_doc_example_validates_and_resolves():
 
 def test_text_and_correction_prompts_do_not_change():
     plain = prompt.build_messages("hello", T0)
-    assert len(plain) == 1 + 2 * len(prompt.EXAMPLES) + 1
+    assert len(plain) == 1 + 2 * (len(prompt.EXAMPLES) + len(prompt.QUESTION_EXAMPLES)) + 1
     assert prompt.DOC_SENTENCE not in plain[0]["content"]
     assert all(prompt.DOC_EXAMPLE[0] != m["content"] for m in plain)
     corr = prompt.build_correction_messages("o", ["c"], T0)
@@ -161,8 +161,9 @@ def test_document_prompt_adds_one_sentence_and_one_example():
     doc = prompt.build_messages("t", T0, document=True)
     plain = prompt.build_messages("t", T0)
     assert doc[0]["content"] == plain[0]["content"] + "\n" + prompt.DOC_SENTENCE
-    assert len(doc) == len(plain) + 2
+    assert len(doc) == len(plain) - 2 * len(prompt.QUESTION_EXAMPLES) + 2  # no question shots
     assert doc[-3]["content"] == prompt.DOC_EXAMPLE[0]
+    assert all(q not in [m["content"] for m in doc] for q, _ in prompt.QUESTION_EXAMPLES)
 
 
 def _tokens(chars: int, per_token: float) -> int:

@@ -281,7 +281,7 @@ def test_new_event_turns_out_to_be_chatter_keeps_the_draft():
 @pytest.mark.parametrize(
     ("intent", "reply"),
     [
-        ("question", card.REPLY_QUESTION),
+        ("question", "Nothing planned in the next 7 days (10–16 Dec)."),
         ("other", card.REPLY_NOTED),
         ("correction", card.REPLY_NO_DRAFT),
         ("confirmation", card.REPLY_NO_DRAFT),
@@ -296,12 +296,71 @@ def test_intents_without_a_draft(intent, reply):
 
 @pytest.mark.parametrize(
     ("intent", "reply"),
-    [("question", card.REPLY_QUESTION), ("other", card.REPLY_NOTED)],
+    [("question", card.REPLY_QUESTION_OPEN_DRAFT), ("other", card.REPLY_NOTED)],
 )
 def test_question_and_other_leave_the_draft_open(intent, reply):
     env = with_draft({"intent": intent})
     env.say("whatever")
     assert env.replies.last == reply
+    assert len(env.repo.by_status("awaiting_confirmation")) == 1
+
+
+def test_question_is_answered_from_the_saved_events(caplog):
+    from datetime import UTC, datetime
+
+    from secondbrain.modules.events.query import AgendaItem
+
+    env = Env({"intent": "question", "when": {"week_offset": 1}})
+    secret = "Zahnarzt-Geheim"
+    env.repo.agenda = [
+        AgendaItem(
+            datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
+            datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
+            False,
+            secret,
+            "Praxis",
+            None,
+            ("card",),
+            None,
+        )
+    ]
+    with caplog.at_level(logging.DEBUG):
+        env.say("What's planned next week?")
+    assert env.replies.last == (
+        f"Next week (14–20 Dec):\nMon 14 Dec 10:00–11:00 {secret} · Praxis\n  Bring: card"
+    )
+    assert env.repo.last_capture().status == "ignored"
+    (call,) = env.repo.agenda_calls
+    assert call == (
+        USER,
+        datetime(2026, 12, 13, 23, 0, tzinfo=UTC),
+        datetime(2026, 12, 20, 23, 0, tzinfo=UTC),
+        15,
+    )
+    assert secret not in caplog.text and "next week" not in caplog.text
+
+
+def test_question_with_many_events_says_how_many_more():
+    from datetime import UTC, datetime
+
+    from secondbrain.modules.events.query import AgendaItem
+
+    env = Env({"intent": "question"})
+    start = datetime(2026, 12, 11, 9, 0, tzinfo=UTC)
+    env.repo.agenda = [
+        AgendaItem(start, None, False, f"E{i}", None, None, (), None) for i in range(16)
+    ]
+    env.say("anything?")
+    assert env.replies.last.splitlines()[-1] == "…and 1 more."
+    assert env.replies.last.count("\n") == 16
+
+
+def test_question_with_open_draft_asks_to_answer_the_card_first():
+    env = with_draft({"intent": "question"})
+    env.say("What's planned next week?")
+    assert env.replies.last == card.REPLY_QUESTION_OPEN_DRAFT
+    assert env.repo.agenda_calls == []
+    assert env.repo.last_capture().status == "ignored"
     assert len(env.repo.by_status("awaiting_confirmation")) == 1
 
 
@@ -507,7 +566,8 @@ def test_no_needs_other_without_when_is_noted():
 
 
 @pytest.mark.parametrize(
-    ("intent", "reply"), [("other", card.REPLY_NOTED), ("question", card.REPLY_QUESTION)]
+    ("intent", "reply"),
+    [("other", card.REPLY_NOTED), ("question", card.REPLY_QUESTION_OPEN_DRAFT)],
 )
 def test_no_needs_same_when_as_the_draft_is_not_an_update(intent, reply):
     env = with_draft({"intent": intent, "when": TUE_TIME})

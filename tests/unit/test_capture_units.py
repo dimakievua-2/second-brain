@@ -186,7 +186,17 @@ def test_correction_messages_shape():
     assert "A draft exists" in msgs[0]["content"]
     assert msgs[-1]["content"] == "Original: orig\nCorrection: c1\nCorrection: c2"
     plain = prompt.build_messages("x", T0)
-    assert len(msgs) == len(plain) + 2 * len(prompt.CORRECTION_EXAMPLES)
+    assert len(msgs) == len(plain) + 2 * (
+        len(prompt.CORRECTION_EXAMPLES) - len(prompt.QUESTION_EXAMPLES)
+    )  # the question shots are for text mode only
+    assert all(q not in [m["content"] for m in msgs] for q, _ in prompt.QUESTION_EXAMPLES)
+
+
+def test_question_shots_are_valid_and_in_text_mode():
+    texts = [m["content"] for m in prompt.build_messages("x", T0)]
+    for user, expected in prompt.QUESTION_EXAMPLES:
+        ext = Extraction.model_validate(expected)
+        assert ext.intent.value == "question" and user in texts
 
 
 # ---- priority ------------------------------------------------------------------------------

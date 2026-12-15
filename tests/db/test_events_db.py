@@ -284,6 +284,175 @@ def _event_row(engine, user):
         ).scalar_one(), cid
 
 
+# ---- agenda (T-023) --------------------------------------------------------------------------
+
+
+def _utc(*args):
+    return datetime(*args, tzinfo=UTC)
+
+
+def _add_event(
+    engine,
+    user,
+    title,
+    starts,
+    ends=None,
+    *,
+    all_day=False,
+    status="confirmed",
+    deleted=False,
+    prep=(),
+    docs=(),
+):
+    """One confirmed capture + event; `prep` = (text, done) pairs, `docs` = (filename, deleted)."""
+    with engine.begin() as c:
+        mid = c.execute(
+            text(
+                "INSERT INTO channel_message (user_id, channel, direction, received_at)"
+                " VALUES (:u, 'simplex', 'in', now()) RETURNING id"
+            ),
+            {"u": user},
+        ).scalar_one()
+        cid = c.execute(
+            text(
+                "INSERT INTO capture (user_id, message_id, status) VALUES (:u, :m, 'confirmed')"
+                " RETURNING id"
+            ),
+            {"u": user, "m": mid},
+        ).scalar_one()
+        eid = c.execute(
+            text(
+                "INSERT INTO event (capture_id, user_id, title, starts_at, ends_at, all_day,"
+                " status, deleted_at, location)"
+                " VALUES (:c, :u, :t, :s, :e, :a, :st, CASE WHEN :d THEN now() END, 'Somewhere')"
+                " RETURNING id"
+            ),
+            {
+                "c": cid,
+                "u": user,
+                "t": title,
+                "s": starts,
+                "e": ends,
+                "a": all_day,
+                "st": status,
+                "d": deleted,
+            },
+        ).scalar_one()
+        for order, (body, done) in enumerate(prep):
+            c.execute(
+                text(
+                    "INSERT INTO prep_item (event_id, text, sort_order, done)"
+                    " VALUES (:e, :t, :o, :d)"
+                ),
+                {"e": eid, "t": body, "o": order, "d": done},
+            )
+        for name, doc_deleted in docs:
+            key = uuid.uuid4().hex
+            doc = c.execute(
+                text(
+                    "INSERT INTO document (user_id, sha256, storage_key, size_bytes, mime,"
+                    " original_filename, deleted_at)"
+                    " VALUES (:u, :h, :k, 1, 'application/pdf', :n,"
+                    " CASE WHEN :d THEN now() END) RETURNING id"
+                ),
+                {"u": user, "h": key * 2, "k": key, "n": name, "d": doc_deleted},
+            ).scalar_one()
+            c.execute(
+                text(
+                    "INSERT INTO event_document (event_id, document_id, role)"
+                    " VALUES (:e, :d, 'source')"
+                ),
+                {"e": eid, "d": doc},
+            )
+    return eid
+
+
+def _agenda(factory, user, start, end, limit=15):
+    from secondbrain.modules.events.repo import list_agenda
+
+    with factory() as s:
+        return list_agenda(s, user, start, end, limit)
+
+
+def test_agenda_returns_only_confirmed_overlapping_events_in_order(engine, factory, user):
+    start, end = _utc(2026, 12, 13, 23), _utc(2026, 12, 20, 23)
+    _add_event(engine, user, "late", _utc(2026, 12, 18, 9), _utc(2026, 12, 18, 10))
+    _add_event(engine, user, "early", _utc(2026, 12, 14, 9), _utc(2026, 12, 14, 10))
+    _add_event(engine, user, "cancelled", _utc(2026, 12, 15, 9), status="cancelled")
+    _add_event(engine, user, "deleted", _utc(2026, 12, 15, 9), deleted=True)
+    _add_event(engine, user, "before", _utc(2026, 12, 13, 9), _utc(2026, 12, 13, 10))
+    _add_event(engine, user, "ends at start", _utc(2026, 12, 13, 22), start)
+    _add_event(engine, user, "starts at end", end, _utc(2026, 12, 21, 1))
+    _add_event(engine, user, "no end at start", start)  # a point exactly at the start: in
+    _add_event(engine, user, "overnight", _utc(2026, 12, 13, 22), _utc(2026, 12, 14, 1))
+    items, total = _agenda(factory, user, start, end)
+    assert [i.title for i in items] == ["overnight", "no end at start", "early", "late"]
+    assert total == 4
+
+
+def test_agenda_all_day_on_first_and_last_day(engine, factory, user):
+    start, end = _utc(2026, 12, 13, 23), _utc(2026, 12, 20, 23)  # Mon 14 – Sun 20 Dec, Berlin
+    _add_event(engine, user, "first", start, all_day=True)
+    _add_event(engine, user, "last", _utc(2026, 12, 19, 23), all_day=True)
+    _add_event(engine, user, "next day", end, all_day=True)
+    _add_event(engine, user, "day before", _utc(2026, 12, 12, 23), all_day=True)
+    items, _ = _agenda(factory, user, start, end)
+    assert [i.title for i in items] == ["first", "last"]
+    assert all(i.all_day for i in items)
+
+
+def test_agenda_prep_items_file_name_and_other_users(engine, factory, user):
+    start, end = _utc(2026, 12, 13, 23), _utc(2026, 12, 20, 23)
+    _add_event(
+        engine,
+        user,
+        "dentist",
+        _utc(2026, 12, 14, 9),
+        _utc(2026, 12, 14, 10),
+        prep=[("referral", False), ("done one", True), ("insurance card", False)],
+        docs=[("gone.pdf", True), ("letter.pdf", False)],
+    )
+    with engine.begin() as c:
+        other = c.execute(
+            text("INSERT INTO app_user (display_name) VALUES ('o') RETURNING id")
+        ).scalar_one()
+    _add_event(engine, other, "not mine", _utc(2026, 12, 14, 9))
+    items, total = _agenda(factory, user, start, end)
+    assert total == 1
+    (one,) = items
+    assert (one.title, one.location, one.all_day) == ("dentist", "Somewhere", False)
+    assert one.prep_items == ("referral", "insurance card")
+    assert one.file_name == "letter.pdf"
+    assert one.ends_at == _utc(2026, 12, 14, 10)
+    assert _agenda(factory, other, start, end)[1] == 1
+
+
+def test_agenda_limit_and_total(engine, factory, user):
+    start, end = _utc(2026, 12, 13, 23), _utc(2026, 12, 20, 23)
+    for i in range(16):
+        _add_event(engine, user, f"e{i:02d}", _utc(2026, 12, 14, 9, i))
+    items, total = _agenda(factory, user, start, end)
+    assert len(items) == 15 and total == 16 and items[0].title == "e00"
+    assert _agenda(factory, user, start, end, limit=3)[0][-1].title == "e02"
+
+
+def test_agenda_end_to_end_through_the_handler(engine, factory, user):
+    _add_event(
+        engine,
+        user,
+        "dentist",
+        _utc(2026, 12, 14, 9),
+        _utc(2026, 12, 14, 10),
+        prep=[("card", False)],
+    )
+    env = Env(factory, user, {"intent": "question", "when": {"week_offset": 1}})
+    env.send("What's planned next week?")
+    env.run()
+    assert env.replies.last == (
+        "Next week (14–20 Dec):\nMon 14 Dec 10:00–11:00 dentist · Somewhere\n  Bring: card"
+    )
+
+
 def test_check_and_unique_constraints(engine, user):
     event_id, capture_id = _event_row(engine, user)
 
