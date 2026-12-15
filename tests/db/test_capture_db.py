@@ -77,7 +77,8 @@ class Env:
     def run(self):
         # Jobs get run_after = the DB clock (now); claim with the real time, not the fake NOW.
         while (job := self.jobs.claim(datetime.now(UTC) + timedelta(seconds=5))) is not None:
-            self.handler(job.payload)
+            if job.kind == "ai_extract":  # reminder jobs (T-022) may be due on the real clock
+                self.handler(job.payload)
             self.jobs.complete(job.id, NOW)
 
 
