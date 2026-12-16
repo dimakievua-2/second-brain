@@ -69,4 +69,4 @@ def test_offline_sql(monkeypatch):
 
 
 def test_single_head():
-    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0007_events"]
+    assert ScriptDirectory.from_config(_cfg()).get_heads() == ["0008_event_google"]

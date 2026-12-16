@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import Text, and_, cast, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -17,6 +17,7 @@ from secondbrain.db.models import (
     Document,
     Event,
     EventDocument,
+    Job,
     MessageDocument,
     PrepItem,
     Reminder,
@@ -30,6 +31,9 @@ from secondbrain.modules.jobs.store import enqueue
 logger = logging.getLogger(__name__)
 
 KIND = "send_reminder"
+PUSH_KIND = "calendar_push"
+AUTH_ERROR = "PermanentJobError: google_auth"  # job.last_error of a push that needs a new sign-in
+AUTH_NOTICE_EVERY = timedelta(hours=24)
 
 
 def _text(value: Any) -> str | None:  # noqa: ANN401
@@ -47,7 +51,12 @@ def _prep_texts(value: Any) -> list[str]:  # noqa: ANN401
 
 
 def save_from_capture(
-    session: Session, capture_id: uuid.UUID, timezone: str, now: datetime
+    session: Session,
+    capture_id: uuid.UUID,
+    timezone: str,
+    now: datetime,
+    *,
+    calendar_push: bool = False,
 ) -> list[PlannedReminder] | None:
     """Write the event of a confirmed capture, its prep items, document link, reminders and jobs.
 
@@ -106,6 +115,8 @@ def save_from_capture(
         session.add(row)
         session.flush()
         enqueue(session, KIND, {"reminder_id": str(row.id)}, run_after=p.remind_at)
+    if calendar_push:
+        enqueue(session, PUSH_KIND, {"event_id": str(event_id)})
     session.flush()
     logger.info("capture %s: event %s saved, %d reminder(s)", cap.id, event_id, len(planned))
     return planned
@@ -289,3 +300,137 @@ class SqlBackfillRepo:
     def save(self, capture_id: uuid.UUID, now: datetime) -> list[PlannedReminder] | None:
         with self._sf.begin() as s:
             return save_from_capture(s, capture_id, self._tz, now)
+
+
+# ---- Google Calendar push ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PushView:
+    event_id: uuid.UUID
+    status: str
+    deleted: bool
+    message_id: uuid.UUID  # the capture's message: where the auth notice goes
+    starts_at: datetime
+    ends_at: datetime | None
+    all_day: bool
+    title: str
+    location: str | None
+    organisation: str | None
+    prep_items: tuple[str, ...]  # not done yet, in order
+    file_name: str | None
+    google_event_id: str | None
+
+
+class SqlPushRepo:
+    """Event data for the Calendar push and the ids that come back. Text is never logged."""
+
+    def __init__(self, factory: sessionmaker[Session]) -> None:
+        self._sf = factory
+
+    def load(self, event_id: uuid.UUID) -> PushView | None:
+        with self._sf() as s:
+            row = s.execute(
+                select(Event, Capture.message_id)
+                .join(Capture, Capture.id == Event.capture_id)
+                .where(Event.id == event_id)
+            ).first()
+            if row is None:
+                return None
+            ev, message_id = row
+            items = s.scalars(
+                select(PrepItem.text)
+                .where(PrepItem.event_id == ev.id, PrepItem.done.is_(False))
+                .order_by(PrepItem.sort_order)
+            ).all()
+            file_name = s.scalar(
+                select(Document.original_filename)
+                .join(EventDocument, EventDocument.document_id == Document.id)
+                .where(EventDocument.event_id == ev.id, Document.deleted_at.is_(None))
+                .order_by(EventDocument.created_at, Document.id)
+                .limit(1)
+            )
+            return PushView(
+                event_id=ev.id,
+                status=ev.status,
+                deleted=ev.deleted_at is not None,
+                message_id=message_id,
+                starts_at=ev.starts_at,
+                ends_at=ev.ends_at,
+                all_day=ev.all_day,
+                title=ev.title,
+                location=ev.location,
+                organisation=ev.organisation,
+                prep_items=tuple(items),
+                file_name=file_name,
+                google_event_id=ev.google_event_id,
+            )
+
+    def mark_synced(
+        self,
+        event_id: uuid.UUID,
+        calendar_id: str,
+        google_event_id: str,
+        etag: str | None,
+        now: datetime,
+    ) -> None:
+        with self._sf.begin() as s:
+            s.execute(
+                update(Event)
+                .where(Event.id == event_id)
+                .values(
+                    google_calendar_id=calendar_id,
+                    google_event_id=google_event_id,
+                    google_etag=etag,
+                    google_synced_at=now,
+                    updated_at=now,
+                )
+            )
+
+    def auth_notice_due(self, now: datetime) -> bool:
+        """True unless a push already failed for a lost sign-in within the last 24 h."""
+        with self._sf() as s:
+            recent = s.scalar(
+                select(
+                    exists().where(
+                        Job.kind == PUSH_KIND,
+                        Job.status == "failed",
+                        Job.last_error == AUTH_ERROR,
+                        Job.updated_at > now - AUTH_NOTICE_EVERY,
+                    )
+                )
+            )
+            return not recent
+
+    # -- backfill --
+
+    def _backfill_ids(self, s: Session, now: datetime) -> list[uuid.UUID]:
+        open_job = exists().where(
+            Job.kind == PUSH_KIND,
+            Job.status.in_(("pending", "running")),
+            Job.payload["event_id"].astext == cast(Event.id, Text),
+        )
+        return list(
+            s.scalars(
+                select(Event.id)
+                .where(
+                    Event.status == "confirmed",
+                    Event.deleted_at.is_(None),
+                    Event.starts_at > now,
+                    Event.google_event_id.is_(None),
+                    ~open_job,
+                )
+                .order_by(Event.starts_at, Event.id)
+            )
+        )
+
+    def count_backfill(self, now: datetime) -> int:
+        with self._sf() as s:
+            return len(self._backfill_ids(s, now))
+
+    def enqueue_backfill(self, now: datetime) -> int:
+        with self._sf.begin() as s:
+            ids = self._backfill_ids(s, now)
+            for event_id in ids:
+                enqueue(s, PUSH_KIND, {"event_id": str(event_id)})
+            return len(ids)

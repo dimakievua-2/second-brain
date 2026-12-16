@@ -50,6 +50,12 @@ class Event(IdMixin, TimestampMixin, Base):
         Text, nullable=False, server_default=sql_text("'confirmed'")
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    google_calendar_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    google_event_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    google_etag: Mapped[str | None] = mapped_column(Text, nullable=True)
+    google_synced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint("status IN " + _in(EVENT_STATUSES), name="status_valid"),

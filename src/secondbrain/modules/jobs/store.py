@@ -21,10 +21,11 @@ from secondbrain.db.models import Job
 KIND_PRIORITY: dict[str, int] = {
     "send_reminder": 0,
     "ai_extract": 1,
-    "ingest_file": 2,
-    "extract_text": 3,
+    "calendar_push": 2,
+    "ingest_file": 3,
+    "extract_text": 4,
 }
-UNKNOWN_KIND_PRIORITY = 4
+UNKNOWN_KIND_PRIORITY = 5
 
 
 def kind_priority(kind: str) -> int:

@@ -32,18 +32,24 @@ def card_line(planned: Sequence[PlannedReminder], timezone: str) -> str:
     return "Reminders: " + ", ".join(parts)
 
 
-def saved_reply(planned: Sequence[PlannedReminder] | None, timezone: str) -> str:
-    """The reply to a yes. `None` = no event was written (no start)."""
+GOOGLE_NOTE = " Adding to Google Calendar."
+
+
+def saved_reply(
+    planned: Sequence[PlannedReminder] | None, timezone: str, google: bool = False
+) -> str:
+    """The reply to a yes. `None` = no event was written (no start). `google` = a push is queued."""
     if planned is None:
         return SAVED
+    note = GOOGLE_NOTE if google else ""
     if not planned:
-        return SAVED_NO_REMINDERS
+        return SAVED_NO_REMINDERS + note
     zone = ZoneInfo(timezone)
     parts = []
     for p in planned:
         t = p.remind_at.astimezone(zone)
         parts.append(f"{WEEKDAYS[t.weekday()]} {t.day} {MONTHS[t.month - 1]} {t:%H:%M}")
-    return f"{SAVED} Reminders: " + ", ".join(parts) + "."
+    return f"{SAVED} Reminders: " + ", ".join(parts) + "." + note
 
 
 def _agenda_when(item: AgendaItem, zone: ZoneInfo) -> str:

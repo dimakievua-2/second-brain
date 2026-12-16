@@ -110,8 +110,9 @@ def test_files_and_backend_secrets_only_on_backend_secrets_read_only():
     doc = yaml.safe_load(COMPOSE.read_text())
     for name, svc in doc["services"].items():
         sources = _sources(svc)
-        for private in ("/files", "/secrets/backend"):
-            assert (private in sources) == (name == "backend"), (name, private)
+        assert ("/files" in sources) == (name == "backend"), name
+        # the one-off Google sign-in also sees the folder (it writes the token file)
+        assert ("/secrets/backend" in sources) == (name in ("backend", "google-auth")), name
         for source in sources:  # the bot never sees secrets or files, wholesale mounts included
             assert name != "simplex" or source in ("/simplex", "/inbox")
     backend = doc["services"]["backend"]
@@ -119,6 +120,21 @@ def test_files_and_backend_secrets_only_on_backend_secrets_read_only():
     assert secrets["read_only"] is True and secrets["target"] == "/run/sb-secrets"
     targets = {v["target"] for v in _binds(backend)}
     assert {"/data/files", "/data/inbox", "/run/sb-secrets"} <= targets
+
+
+def test_google_auth_is_a_one_off_tool_with_a_writable_secrets_mount_and_no_port():
+    doc = yaml.safe_load(COMPOSE.read_text())
+    svc = doc["services"]["google-auth"]
+    assert svc["profiles"] == ["tools"]
+    assert svc["restart"] == "no"
+    assert "ports" not in svc and "expose" not in svc and "env_file" not in svc
+    assert "depends_on" not in svc
+    assert "networks" not in svc  # default bridge: internet only, no postgres/ollama
+    (mount,) = _binds(svc)
+    assert mount["target"] == "/run/sb-secrets"
+    assert not mount.get("read_only")
+    assert mount["bind"]["create_host_path"] is False
+    assert svc["command"][-1] == "google-auth"
 
 
 def test_backend_tmpfs_are_private_and_sized():
