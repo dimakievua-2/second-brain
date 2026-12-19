@@ -14,12 +14,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from secondbrain.modules.google.oauth import (
+from secondbrain.modules.google.errors import (
     HTTP_TIMEOUT,
     AuthExpired,
+    GoogleError,
     GoogleTemporary,
-    TokenSource,
 )
+from secondbrain.modules.google.service_account import ServiceAccountTokens
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +78,12 @@ def build_event_body(
     return body
 
 
-RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"}
+RATE_LIMIT_REASONS = {
+    "rateLimitExceeded",
+    "userRateLimitExceeded",
+    "quotaExceeded",
+    "calendarUsageLimitsExceeded",
+}
 
 
 def _is_rate_limit(resp: httpx.Response) -> bool:
@@ -96,9 +102,36 @@ class InsertResult:
 
 
 class CalendarClient:
-    def __init__(self, http: httpx.Client, tokens: TokenSource) -> None:
+    def __init__(self, http: httpx.Client, tokens: ServiceAccountTokens) -> None:
         self._http = http
         self._tokens = tokens
+
+    def check(self, calendar_id: str) -> None:
+        """GET the calendar: proves the token works and the calendar is shared. Returns nothing."""
+        url = f"{API}/calendars/{quote(calendar_id, safe='')}"
+        resp = self._get(url, self._tokens.get())
+        if resp.status_code == 401:
+            resp = self._get(url, self._tokens.get(force=True))
+            if resp.status_code == 401:
+                raise AuthExpired("unauthorized")
+        status = resp.status_code
+        if status == 200:
+            return
+        if status >= 500 or status == 429:
+            raise GoogleTemporary(f"http_{status}")
+        if status == 403 and _is_rate_limit(resp):
+            raise GoogleTemporary("rate_limit")
+        if status in (403, 404):
+            raise GoogleError("calendar_not_shared")
+        raise GoogleTemporary(f"http_{status}")
+
+    def _get(self, url: str, token: str) -> httpx.Response:
+        try:
+            return self._http.get(
+                url, headers={"Authorization": f"Bearer {token}"}, timeout=HTTP_TIMEOUT
+            )
+        except httpx.HTTPError:
+            raise GoogleTemporary("network") from None
 
     def insert(self, calendar_id: str, event_id: str, body: dict) -> InsertResult:
         """201 -> created, 409 -> already exists; 401 gets one forced refresh, then AuthExpired."""

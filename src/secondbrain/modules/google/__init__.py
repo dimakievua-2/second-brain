@@ -1,1 +1,1 @@
-"""Google access over plain HTTPS (httpx): OAuth sign-in, token refresh, Calendar events."""
+"""Google access over plain HTTPS (httpx): service account token, Calendar events."""

@@ -61,38 +61,45 @@ def _start_background(app: FastAPI) -> None:
 
 
 def _google_enabled(settings: Settings) -> bool:
-    """Once at start: Google Calendar is on when the sign-in left a token file. Needs a restart."""
-    enabled = settings.jobs_enabled and Path(settings.google_token_file).is_file()
-    logger.info("google calendar: %s", "enabled" if enabled else "disabled")
+    """Once at start: Google Calendar is on when the key file exists and a calendar id is set."""
+    from secondbrain.modules.google.service_account import calendar_enabled
+
+    enabled, reason = calendar_enabled(
+        settings.google_service_account_file, settings.google_calendar_id, settings.jobs_enabled
+    )
+    logger.info("google calendar: %s", "enabled" if enabled else f"disabled ({reason})")
     return enabled
 
 
 class _LazyCalendar:
-    """Reads the client and token files on the first push, so a bad file fails the job (and tells
-    the owner) instead of keeping the handler out of the registry. Failures are not cached."""
+    """Reads the key file on the first push, so a bad file fails the job (and tells the owner)
+    instead of keeping the handler out of the registry. Failures are not cached."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client = None
+        self._http = None
 
     def insert(self, calendar_id: str, event_id: str, body: dict):  # noqa: ANN201
         import httpx
 
-        from secondbrain.modules.google import oauth
         from secondbrain.modules.google.calendar import CalendarClient
+        from secondbrain.modules.google.errors import AuthExpired, GoogleError
+        from secondbrain.modules.google.service_account import ServiceAccountTokens, read_key_file
 
         if self._client is None:
             try:
-                client = oauth.read_client_file(self._settings.google_client_secret_file)
-            except oauth.ConsentError as exc:  # unusable client file = sign-in problem
-                raise oauth.AuthExpired(exc.code) from None
-            refresh = oauth.read_refresh_token(self._settings.google_token_file)
-            http = httpx.Client()
-            self._client = CalendarClient(http, oauth.TokenSource(http, client, refresh))
+                key = read_key_file(self._settings.google_service_account_file)
+            except GoogleError as exc:  # unusable key file = access problem
+                raise AuthExpired(exc.code) from None
+            self._http = httpx.Client()
+            self._client = CalendarClient(self._http, ServiceAccountTokens(self._http, key))
         try:
             return self._client.insert(calendar_id, event_id, body)
-        except oauth.AuthExpired:
-            self._client = None  # re-read the token file next time: a new sign-in works at once
+        except AuthExpired:
+            self._http.close()
+            self._http = None
+            self._client = None  # re-read the key file next time: a new key works at once
             raise
 
 

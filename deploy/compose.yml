@@ -9,7 +9,7 @@
 # stores encrypted files), backend-test (profile "test", DB tests), ollama, simplex (SimpleX CLI,
 # private network "chat", data in ${DATA_ROOT}/simplex owned by uid 10002).
 # Only backend + simplex share ${DATA_ROOT}/inbox (group 10010); only backend sees files/ and
-# secrets/backend (plus the one-off google-auth tool, which writes the token file there). The data directories must exist before start (create_host_path: false).
+# secrets/backend. The data directories must exist before start (create_host_path: false).
 #
 # Ollama keeps its (public) models outside the encrypted volume so it works without an unlock.
 
@@ -143,26 +143,6 @@ services:
     command: ["pytest", "-p", "no:cacheprovider", "-m", "db", "tests/db"]
     networks:
       - secondbrain
-
-  # One-time Google sign-in (profile "tools"): the only place besides backend that sees
-  # secrets/backend, and the only one that may write it (the token file). No port, no database.
-  # docker compose -f deploy/compose.yml --profile tools run --build --rm google-auth
-  google-auth:
-    profiles: [tools]
-    build:
-      context: ..
-    restart: "no"
-    stdin_open: true
-    tty: true
-    command: ["python", "-m", "secondbrain.cli", "google-auth"]
-    volumes:
-      - type: bind
-        source: ${DATA_ROOT:-/srv/secondbrain}/secrets/backend
-        target: /run/sb-secrets
-        bind:
-          create_host_path: false
-    # No networks entry: the default bridge gives outbound internet only, no route to
-    # postgres or ollama on the "secondbrain" network.
 
   ollama:
     image: ollama/ollama:0.40.13

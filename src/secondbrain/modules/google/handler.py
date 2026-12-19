@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from secondbrain.modules.events.repo import PUSH_KIND, PushView
 from secondbrain.modules.google.calendar import CalendarClient, build_event_body
-from secondbrain.modules.google.oauth import AuthExpired, GoogleTemporary
+from secondbrain.modules.google.errors import AuthExpired, GoogleTemporary
 from secondbrain.modules.jobs.registry import JobError, JobKind, PermanentJobError
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,10 @@ logger = logging.getLogger(__name__)
 __all__ = ["AUTH_MESSAGE", "KIND", "CalendarPushHandler"]
 
 KIND = PUSH_KIND
-AUTH_MESSAGE = "Google Calendar stopped working (sign-in expired). Run the Google sign-in again."
+AUTH_MESSAGE = (
+    "Google Calendar stopped working (access denied). "
+    "Check the service account key and the calendar sharing."
+)
 
 Reply = Callable[[uuid.UUID, str], None]
 
@@ -50,7 +53,7 @@ class CalendarPushHandler:
         repo: PushRepo,
         client: CalendarClient,
         reply: Reply,
-        calendar_id: str = "primary",
+        calendar_id: str,
         timezone: str = "Europe/Berlin",
         now: Callable[[], datetime] = _utcnow,
     ) -> None:
@@ -91,7 +94,7 @@ class CalendarPushHandler:
             result = self._client.insert(self._calendar_id, event_id.hex, body)
         except AuthExpired as exc:
             self._tell_auth_lost(event_id, view.message_id)
-            logger.warning("calendar push %s: sign-in lost (%s)", event_id, exc.code)
+            logger.warning("calendar push %s: access denied (%s)", event_id, exc.code)
             raise PermanentJobError("google_auth") from None
         except GoogleTemporary as exc:
             raise JobError(exc.code) from None
