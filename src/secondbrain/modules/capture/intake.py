@@ -41,7 +41,9 @@ def apply_word(
     if not tx.transition(draft.id, outcome.status, (state.AWAITING,), now, revision=draft.revision):
         return None
     if outcome.status == state.CONFIRMED:
-        return texts.saved_reply(tx.save_event(draft.id, timezone, now), timezone)
+        planned = tx.save_event(draft.id, timezone, now)
+        google = planned is not None and tx.calendar_push
+        return texts.saved_reply(planned, timezone, google=google)
     return outcome.reply
 
 

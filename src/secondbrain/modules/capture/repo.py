@@ -79,6 +79,8 @@ class Execution:
 
 
 class CaptureTx(Protocol):
+    calendar_push: bool  # Google Calendar is enabled: a confirmed event also queues a push
+
     def insert_message(
         self, user_id: uuid.UUID, external_id: str, text: str | None, received_at: datetime
     ) -> uuid.UUID | None: ...
@@ -157,8 +159,9 @@ def _row(c: Capture, text: str | None, received_at: datetime) -> CaptureRow:
 
 
 class SqlCaptureTx:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, calendar_push: bool = False) -> None:
         self._s = session
+        self.calendar_push = calendar_push
 
     def insert_message(
         self, user_id: uuid.UUID, external_id: str, text: str | None, received_at: datetime
@@ -427,7 +430,9 @@ class SqlCaptureTx:
         self, capture_id: uuid.UUID, timezone: str, now: datetime
     ) -> list[PlannedReminder] | None:
         """The event, prep items, reminders and jobs of a confirmed capture: same transaction."""
-        return save_from_capture(self._s, capture_id, timezone, now)
+        return save_from_capture(
+            self._s, capture_id, timezone, now, calendar_push=self.calendar_push
+        )
 
     def list_agenda(
         self, user_id: uuid.UUID, start_utc: datetime, end_utc: datetime, limit: int
@@ -453,10 +458,11 @@ class SqlCaptureTx:
 
 
 class SqlCaptureRepo:
-    def __init__(self, factory: sessionmaker[Session]) -> None:
+    def __init__(self, factory: sessionmaker[Session], calendar_push: bool = False) -> None:
         self._sf = factory
+        self._calendar_push = calendar_push
 
     @contextmanager
     def tx(self) -> Iterator[CaptureTx]:
         with self._sf.begin() as session:
-            yield SqlCaptureTx(session)
+            yield SqlCaptureTx(session, self._calendar_push)

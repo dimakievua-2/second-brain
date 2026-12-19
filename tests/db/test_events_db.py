@@ -483,3 +483,116 @@ def test_check_and_unique_constraints(engine, user):
         e=event_id,
         d=uuid.uuid4(),  # no such document
     )
+
+
+# ---- Google Calendar push (T-024) --------------------------------------------------------------
+
+
+def _push_jobs(engine):
+    with engine.connect() as c:
+        return c.execute(
+            text("SELECT payload, status, last_error FROM job WHERE kind='calendar_push'")
+        ).all()
+
+
+def test_0008_down_and_up_again(cfg, engine):
+    command.downgrade(cfg, "0007_events")
+    with engine.connect() as c:
+        cols = set(
+            c.execute(
+                text("SELECT column_name FROM information_schema.columns WHERE table_name='event'")
+            ).scalars()
+        )
+    assert cols.isdisjoint(
+        {"google_calendar_id", "google_event_id", "google_etag", "google_synced_at"}
+    )
+    command.upgrade(cfg, "head")
+
+
+def test_yes_with_google_enabled_enqueues_push_in_the_same_transaction(engine, factory, user):
+    env = Env(factory, user, {**DENTIST, "prep_items": ["X-ray"]})
+    env.repo = SqlCaptureRepo(factory, calendar_push=True)
+    env.intake = CaptureIntake(env.repo, lambda: NOW, TZ)
+    assert env.draft_and_yes() == YES_REPLY + " Adding to Google Calendar."
+    with engine.connect() as c:
+        event_id = c.execute(text("SELECT id FROM event")).scalar_one()
+    jobs = _push_jobs(engine)
+    assert [(j.payload, j.status) for j in jobs] == [({"event_id": str(event_id)}, "pending")]
+
+
+def test_yes_with_google_disabled_enqueues_no_push(engine, factory, user):
+    env = Env(factory, user, {**DENTIST})
+    assert env.draft_and_yes() == YES_REPLY
+    assert _push_jobs(engine) == []
+
+
+def test_push_is_rolled_back_with_a_failed_confirm(engine, factory, user, monkeypatch):
+    env = Env(factory, user, {**DENTIST})
+    env.repo = SqlCaptureRepo(factory, calendar_push=True)
+    env.intake = CaptureIntake(env.repo, lambda: NOW, TZ)
+    env.send("Dentist next Tuesday 10:00, bring X-ray")
+    env.run()
+
+    from secondbrain.modules.events import repo as events_repo
+
+    real = events_repo.enqueue
+
+    def boom_on_push(session, kind, *args, **kwargs):
+        if kind == "calendar_push":
+            raise RuntimeError("forced")
+        return real(session, kind, *args, **kwargs)
+
+    monkeypatch.setattr(events_repo, "enqueue", boom_on_push)
+    with pytest.raises(RuntimeError):
+        env.send("yes")
+    assert count(engine, "event") == 0 and count(engine, "reminder") == 0
+    assert _push_jobs(engine) == []
+
+
+def test_push_repo_load_mark_synced_and_auth_notice(engine, factory, user):
+    from secondbrain.modules.events.repo import SqlPushRepo
+
+    event_id, _ = _event_row(engine, user)
+    repo = SqlPushRepo(factory)
+    view = repo.load(event_id)
+    assert view is not None and view.google_event_id is None and view.title == "t"
+    repo.mark_synced(event_id, "primary", event_id.hex, '"e"', NOW)
+    assert repo.load(event_id).google_event_id == event_id.hex
+    with engine.connect() as c:
+        row = c.execute(
+            text("SELECT google_calendar_id, google_etag, google_synced_at FROM event")
+        ).one()
+    assert (row[0], row[1], row[2]) == ("primary", '"e"', NOW)
+    assert repo.load(uuid.uuid4()) is None
+
+    assert repo.auth_notice_due(NOW) is True
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "INSERT INTO job (kind, payload, status, last_error, updated_at)"
+                " VALUES ('calendar_push', '{}', 'failed', 'PermanentJobError: google_auth', :t)"
+            ),
+            {"t": NOW - timedelta(hours=1)},
+        )
+    assert repo.auth_notice_due(NOW) is False
+    assert repo.auth_notice_due(NOW + timedelta(hours=25)) is True
+
+
+def test_push_backfill_selects_the_right_events_and_is_idempotent(engine, factory, user):
+    from secondbrain.modules.events.repo import SqlPushRepo
+
+    future = _utc(2026, 12, 20, 10)
+    keep = _add_event(engine, user, "future", future)
+    _add_event(engine, user, "past", _utc(2026, 12, 1, 10))
+    _add_event(engine, user, "cancelled", future, status="cancelled")
+    _add_event(engine, user, "deleted", future, deleted=True)
+    synced = _add_event(engine, user, "synced", future)
+    repo = SqlPushRepo(factory)
+    repo.mark_synced(synced, "primary", synced.hex, None, NOW)
+
+    assert repo.count_backfill(NOW) == 1
+    assert _push_jobs(engine) == []  # a dry run writes nothing
+    assert repo.enqueue_backfill(NOW) == 1
+    assert [j.payload for j in _push_jobs(engine)] == [{"event_id": str(keep)}]
+    assert repo.enqueue_backfill(NOW) == 0  # the open job is not doubled
+    assert repo.count_backfill(NOW) == 0

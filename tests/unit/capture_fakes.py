@@ -74,6 +74,8 @@ class FakeRepo:
 
 
 class FakeTx:
+    calendar_push = False
+
     def __init__(self, repo: FakeRepo) -> None:
         self.r = repo
 

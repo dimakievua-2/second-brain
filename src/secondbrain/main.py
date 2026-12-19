@@ -43,18 +43,57 @@ def _start_background(app: FastAPI) -> None:
 
     app.state.ocr = _check_ocr(settings)
 
+    google = _google_enabled(settings)
     capture = None
     if settings.jobs_enabled:  # without the job runner a queued capture would never be read
         from secondbrain.modules.capture.intake import CaptureIntake
         from secondbrain.modules.capture.repo import SqlCaptureRepo
 
-        capture = CaptureIntake(SqlCaptureRepo(factory), timezone=settings.app_timezone)
+        capture = CaptureIntake(
+            SqlCaptureRepo(factory, calendar_push=google), timezone=settings.app_timezone
+        )
 
     simplex_runner = _build_simplex(settings, factory, files.status == "ok", capture)
     app.state.simplex_runner = simplex_runner
-    _start_jobs(app, settings, factory, files, simplex_runner)
+    _start_jobs(app, settings, factory, files, simplex_runner, google)
     if simplex_runner is not None:
         simplex_runner.start()
+
+
+def _google_enabled(settings: Settings) -> bool:
+    """Once at start: Google Calendar is on when the sign-in left a token file. Needs a restart."""
+    enabled = settings.jobs_enabled and Path(settings.google_token_file).is_file()
+    logger.info("google calendar: %s", "enabled" if enabled else "disabled")
+    return enabled
+
+
+class _LazyCalendar:
+    """Reads the client and token files on the first push, so a bad file fails the job (and tells
+    the owner) instead of keeping the handler out of the registry. Failures are not cached."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._client = None
+
+    def insert(self, calendar_id: str, event_id: str, body: dict):  # noqa: ANN201
+        import httpx
+
+        from secondbrain.modules.google import oauth
+        from secondbrain.modules.google.calendar import CalendarClient
+
+        if self._client is None:
+            try:
+                client = oauth.read_client_file(self._settings.google_client_secret_file)
+            except oauth.ConsentError as exc:  # unusable client file = sign-in problem
+                raise oauth.AuthExpired(exc.code) from None
+            refresh = oauth.read_refresh_token(self._settings.google_token_file)
+            http = httpx.Client()
+            self._client = CalendarClient(http, oauth.TokenSource(http, client, refresh))
+        try:
+            return self._client.insert(calendar_id, event_id, body)
+        except oauth.AuthExpired:
+            self._client = None  # re-read the token file next time: a new sign-in works at once
+            raise
 
 
 def _check_ocr(settings: Settings) -> str:
@@ -92,7 +131,14 @@ def _build_simplex(settings: Settings, factory, files_ok: bool, capture=None):  
     )
 
 
-def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner) -> None:  # noqa: ANN001
+def _start_jobs(
+    app: FastAPI,
+    settings: Settings,
+    factory,  # noqa: ANN001
+    files,  # noqa: ANN001
+    simplex_runner,  # noqa: ANN001
+    google: bool = False,
+) -> None:
     if not settings.jobs_enabled:
         logger.info("jobs: disabled by setting")
         return
@@ -109,7 +155,7 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
     from secondbrain.modules.documents.tools import Tools
     from secondbrain.modules.events.handler import KIND as REMINDER_KIND
     from secondbrain.modules.events.handler import SendReminderHandler
-    from secondbrain.modules.events.repo import SqlEventRepo
+    from secondbrain.modules.events.repo import SqlEventRepo, SqlPushRepo
     from secondbrain.modules.jobs.runner import JobRunner
     from secondbrain.modules.jobs.store import SqlJobStore
 
@@ -138,7 +184,7 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
         slice_seconds=settings.extract_slice_seconds,
     )
     capture = CaptureHandler(
-        SqlCaptureRepo(factory),
+        SqlCaptureRepo(factory, calendar_push=google),
         OllamaClient(
             settings.ollama_url,
             timeout=settings.ollama_timeout_seconds,
@@ -158,6 +204,18 @@ def _start_jobs(app: FastAPI, settings: Settings, factory, files, simplex_runner
         CAPTURE_KIND: capture.kind(),
         REMINDER_KIND: reminders.kind(),
     }
+    if google:
+        from secondbrain.modules.google.handler import KIND as PUSH_KIND
+        from secondbrain.modules.google.handler import CalendarPushHandler
+
+        push = CalendarPushHandler(
+            SqlPushRepo(factory),
+            _LazyCalendar(settings),  # type: ignore[arg-type]
+            reply,
+            settings.google_calendar_id,
+            settings.app_timezone,
+        )
+        registry[PUSH_KIND] = push.kind()
 
     def housekeeping() -> None:
         sweep_inbox(settings.inbox_dir)
