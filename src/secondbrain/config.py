@@ -54,10 +54,10 @@ class Settings(BaseSettings):
     ollama_keep_alive: str = "30m"
     # Capture of files (T-020): characters of document text sent to the model (budget: num_ctx).
     capture_doc_max_chars: int = 3000
-    # Google Calendar (T-024). Enabled at start-up when the token file exists.
-    google_client_secret_file: str = "/run/sb-secrets/google_client_secret.json"
-    google_token_file: str = "/run/sb-secrets/google_token.json"
-    google_calendar_id: str = "primary"
+    # Google Calendar via a service account (T-025). Enabled at start-up when the key file exists
+    # and a calendar id (not "primary") is set; the calendar must be shared with the account.
+    google_service_account_file: str = "/run/sb-secrets/google_service_account.json"
+    google_calendar_id: str = ""
 
     @field_validator(
         "text_min_chars",

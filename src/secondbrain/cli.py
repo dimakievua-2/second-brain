@@ -8,8 +8,8 @@
 `capture-stats [--since YYYY-MM-DD]`: counts of drafts by outcome and median time to card.
 `events-backfill [--dry-run]`: events and reminders for confirmed captures without one (counts).
 
-`google-auth [--check]`: one-time Google Calendar sign-in (paste the redirect address); `--check`
-refreshes once and prints ok or an error code.
+`google-check`: gets a service account token and reads the calendar once; prints one word
+(ok, no_key_file, bad_key_file, calendar_id_missing, token_denied, calendar_not_shared, network).
 `calendar-push-backfill [--dry-run]`: queue Calendar pushes for confirmed future events (counts).
 
 The pairing link is printed to the terminal only (with a QR code). It is never logged.
@@ -25,7 +25,6 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Protocol, TextIO
 
 import httpx
@@ -299,69 +298,47 @@ def _backfill_from_settings(dry_run: bool) -> int:
     return events_backfill(repo, tz, dry_run=dry_run, out=sys.stdout)
 
 
-GOOGLE_CLIENT_DEFAULT = "/run/sb-secrets/google_client_secret.json"
-GOOGLE_TOKEN_DEFAULT = "/run/sb-secrets/google_token.json"
+GOOGLE_KEY_DEFAULT = "/run/sb-secrets/google_service_account.json"
+_CHECK_WORDS = {"no_key_file", "bad_key_file", "calendar_not_shared"}
 
 
-def _google_paths() -> tuple[str, str]:
-    """Read from the environment only: the sign-in must run without database settings."""
+def _google_settings() -> tuple[str, str]:
+    """Read from the environment only: the check must run without database settings."""
     return (
-        os.environ.get("GOOGLE_CLIENT_SECRET_FILE") or GOOGLE_CLIENT_DEFAULT,
-        os.environ.get("GOOGLE_TOKEN_FILE") or GOOGLE_TOKEN_DEFAULT,
+        os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE") or GOOGLE_KEY_DEFAULT,
+        os.environ.get("GOOGLE_CALENDAR_ID", ""),
     )
 
 
-def google_auth(
-    client_file: str,
-    token_file: str,
-    *,
-    http: httpx.Client,
-    ask: Callable[[str], str],
-    out: TextIO,
-    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+def google_check(
+    key_file: str, calendar_id: str, *, http: httpx.Client | None = None, out: TextIO
 ) -> int:
-    """One-time sign-in: print the consent URL, read the pasted address, write the token file.
+    """Token + one GET of the calendar. Prints exactly one word: ok, no_key_file, bad_key_file,
+    calendar_id_missing, token_denied, calendar_not_shared or network. No secrets."""
+    from secondbrain.modules.google import calendar, errors, service_account
 
-    Prints a fixed success line or a fixed error word; never a token, a code or a response body.
-    """
-    from secondbrain.modules.google import oauth
-
+    word = "ok"
+    own = http is None
+    client = http or httpx.Client()
+    cid = calendar_id.strip()
     try:
-        client = oauth.read_client_file(client_file)
-        state, verifier = oauth.new_state(), oauth.new_verifier()
-        print("Open this address in a browser and approve:", file=out)
-        print(oauth.build_consent_url(client.client_id, state, verifier), file=out)
-        print(
-            "The browser will then fail to load 127.0.0.1:8765. That is expected: copy the whole\n"
-            "address from the address bar.",
-            file=out,
-        )
-        code = oauth.parse_redirect(ask("Paste the address here: "), state)
-        grant = oauth.exchange_code(http, client, code, verifier)
-        oauth.write_token_file(token_file, grant, now)
-    except oauth.GoogleError as exc:
-        print(f"Google sign-in failed: {exc.code}", file=out)
-        return 2
-    except OSError as exc:
-        print(f"Google sign-in failed: token file not written ({type(exc).__name__})", file=out)
-        return 2
-    print("Google Calendar: signed in, scopes ok.", file=out)
-    return 0
-
-
-def google_check(client_file: str, token_file: str, *, http: httpx.Client, out: TextIO) -> int:
-    """Refresh once: prints `ok` or an error code. No secrets."""
-    from secondbrain.modules.google import oauth
-
-    try:
-        client = oauth.read_client_file(client_file)
-        refresh = oauth.read_refresh_token(token_file)
-        oauth.TokenSource(http, client, refresh).get()
-    except oauth.GoogleError as exc:
-        print(exc.code, file=out)
-        return 1
-    print("ok", file=out)
-    return 0
+        if not cid or cid.lower() == "primary":
+            word = "calendar_id_missing"
+        else:
+            key = service_account.read_key_file(key_file)
+            tokens = service_account.ServiceAccountTokens(client, key)
+            calendar.CalendarClient(client, tokens).check(cid)
+    except errors.GoogleTemporary:
+        word = "network"
+    except errors.AuthExpired:
+        word = "token_denied"
+    except errors.GoogleError as exc:
+        word = exc.code if exc.code in _CHECK_WORDS else "network"
+    finally:
+        if own:
+            client.close()
+    print(word, file=out)
+    return 0 if word == "ok" else 1
 
 
 class PushBackfillRepo(Protocol):
@@ -371,22 +348,24 @@ class PushBackfillRepo(Protocol):
 
 def calendar_push_backfill(
     repo: PushBackfillRepo,
-    token_file: str,
+    enabled: tuple[bool, str],
     *,
     dry_run: bool,
     out: TextIO,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> int:
     """Queue `calendar_push` for confirmed future events without a Google id. Counts only."""
-    if not Path(token_file).is_file():
-        print("Google Calendar is not enabled (no token file). Sign in first.", file=out)
+    if not enabled[0]:
+        print(f"Google Calendar is not enabled ({enabled[1]}).", file=out)
         return 2
     try:
         if dry_run:
             print(f"dry run, nothing written. {repo.count_backfill(now())} to queue", file=out)
         else:
             print(f"{repo.enqueue_backfill(now())} queued", file=out)
-            print("(the backend must have been restarted after sign-in to process them)", file=out)
+            print(
+                "(the backend must have been restarted after the setup to process them)", file=out
+            )
     except Exception as exc:  # noqa: BLE001 - class name only
         print(f"backfill failed ({type(exc).__name__})", file=sys.stderr)
         return 1
@@ -419,7 +398,6 @@ def main(
     backfill_tz: str = "Europe/Berlin",
     google_http: httpx.Client | None = None,
     google_files: tuple[str, str] | None = None,
-    ask: Callable[[str], str] = input,
     push_repo: PushBackfillRepo | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(prog="secondbrain.cli")
@@ -452,21 +430,22 @@ def main(
     cstats.add_argument("--since", help="only messages from this date (YYYY-MM-DD, Berlin time)")
     backfill = sub.add_parser("events-backfill", help="events for confirmed captures without one")
     backfill.add_argument("--dry-run", action="store_true", help="count only, write nothing")
-    gauth = sub.add_parser("google-auth", help="one-time Google Calendar sign-in")
-    gauth.add_argument("--check", action="store_true", help="refresh once, print ok or a code")
+    sub.add_parser("google-check", help="check the Google service account and calendar sharing")
     push = sub.add_parser("calendar-push-backfill", help="push future events to Google Calendar")
     push.add_argument("--dry-run", action="store_true", help="count only, write nothing")
     args = parser.parse_args(argv)
-    if args.command == "google-auth":
-        client_file, token_file = google_files or _google_paths()
-        with google_http or httpx.Client() as http:
-            if args.check:
-                return google_check(client_file, token_file, http=http, out=sys.stdout)
-            return google_auth(client_file, token_file, http=http, ask=ask, out=sys.stdout)
+    if args.command == "google-check":
+        key_file, calendar_id = google_files or _google_settings()
+        return google_check(key_file, calendar_id, http=google_http, out=sys.stdout)
     if args.command == "calendar-push-backfill":
-        token_file = (google_files or _google_paths())[1]
+        from secondbrain.modules.google.service_account import calendar_enabled
+
+        key_file, calendar_id = google_files or _google_settings()
         return calendar_push_backfill(
-            push_repo or _push_repo(), token_file, dry_run=args.dry_run, out=sys.stdout
+            push_repo or _push_repo(),
+            calendar_enabled(key_file, calendar_id),
+            dry_run=args.dry_run,
+            out=sys.stdout,
         )
     if args.command == "events-backfill":
         if backfill_repo is not None:

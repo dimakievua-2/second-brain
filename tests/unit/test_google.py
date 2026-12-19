@@ -1,27 +1,29 @@
-"""Google sign-in, token refresh, Calendar insert and the push job (MockTransport, no network).
+"""Google service account, Calendar insert/check and the push job (MockTransport, no network).
 
 All data is invented. Nothing here may reach the network.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
-import os
-import stat
 import uuid
 from datetime import UTC, datetime
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from secondbrain import cli
 from secondbrain.modules.events import texts
 from secondbrain.modules.events.plan import PlannedReminder
 from secondbrain.modules.events.repo import PushView
-from secondbrain.modules.google import oauth
+from secondbrain.modules.google import errors
+from secondbrain.modules.google import service_account as sa
 from secondbrain.modules.google.calendar import CalendarClient, build_event_body
 from secondbrain.modules.google.handler import AUTH_MESSAGE, CalendarPushHandler
 from secondbrain.modules.jobs.registry import JobError, PermanentJobError
@@ -29,9 +31,17 @@ from secondbrain.modules.jobs.registry import JobError, PermanentJobError
 TZ = "Europe/Berlin"
 BERLIN = ZoneInfo(TZ)
 NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
-SECRET_TOKEN = "rt-SECRET-refresh"
 ACCESS = "at-SECRET-access"
-CLIENT = oauth.ClientInfo("cid.apps.example", "csecret-xyz")
+EMAIL = "sb-test@project-x.iam.example"
+KEY_ID = "kid-123"
+CAL = "owner@example.org"
+
+_PRIVATE = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+PEM = _PRIVATE.private_bytes(
+    serialization.Encoding.PEM,
+    serialization.PrivateFormat.PKCS8,
+    serialization.NoEncryption(),
+).decode()
 
 
 def http_with(handler) -> httpx.Client:
@@ -42,149 +52,103 @@ def token_ok(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json={"access_token": ACCESS, "expires_in": 3600})
 
 
-# ---- consent url -------------------------------------------------------------------------------
+def key_data(**kw) -> dict:
+    data = {
+        "type": "service_account",
+        "client_email": EMAIL,
+        "private_key": PEM,
+        "private_key_id": KEY_ID,
+        "token_uri": sa.TOKEN_URL,
+    }
+    data.update(kw)
+    return data
 
 
-def test_consent_url_has_scopes_pkce_state_offline_consent():
-    verifier = oauth.new_verifier()
-    url = oauth.build_consent_url("cid", "st4te", verifier)
-    parts = urlsplit(url)
-    assert f"{parts.scheme}://{parts.netloc}{parts.path}" == oauth.AUTH_URL
-    q = {k: v[0] for k, v in parse_qs(parts.query).items()}
-    assert q["scope"].split() == [oauth.SCOPE_WRITE, oauth.SCOPE_READ]
-    assert q["access_type"] == "offline" and q["prompt"] == "consent"
-    assert q["state"] == "st4te" and q["client_id"] == "cid"
-    assert q["redirect_uri"] == "http://127.0.0.1:8765/" and q["response_type"] == "code"
-    assert q["code_challenge_method"] == "S256"
-    assert q["code_challenge"] == oauth.challenge_for(verifier)
-    assert verifier not in url
-    assert 43 <= len(verifier) <= 128
+def write_key(tmp_path, **kw) -> str:
+    p = tmp_path / "key.json"
+    p.write_text(json.dumps(key_data(**kw)))
+    return str(p)
 
 
-def test_pkce_challenge_matches_rfc_example():
-    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-    assert oauth.challenge_for(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-
-
-# ---- pasted address ----------------------------------------------------------------------------
-
-
-def test_parse_redirect_ok():
-    assert (
-        oauth.parse_redirect("http://127.0.0.1:8765/?state=S&code=4%2Fabc&scope=x", "S") == "4/abc"
+def make_key(tmp_path=None, **kw) -> sa.ServiceAccountKey:
+    return sa.ServiceAccountKey(
+        kw.get("client_email", EMAIL), kw.get("private_key", PEM), KEY_ID, sa.TOKEN_URL
     )
+
+
+def b64d(part: str) -> bytes:
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+# ---- key file ----------------------------------------------------------------------------------
+
+
+def test_read_key_file_ok_and_repr_hides_secrets(tmp_path):
+    key = sa.read_key_file(write_key(tmp_path))
+    assert key.client_email == EMAIL and key.private_key_id == KEY_ID
+    assert PEM not in repr(key) and EMAIL not in repr(key)
+
+
+def test_read_key_file_missing(tmp_path):
+    with pytest.raises(errors.GoogleError) as exc:
+        sa.read_key_file(tmp_path / "nope.json")
+    assert exc.value.code == "no_key_file"
+
+
+def test_read_key_file_bad_json(tmp_path):
+    p = tmp_path / "k.json"
+    p.write_text("{not json")
+    with pytest.raises(errors.GoogleError) as exc:
+        sa.read_key_file(p)
+    assert exc.value.code == "bad_key_file"
 
 
 @pytest.mark.parametrize(
-    ("pasted", "word"),
+    "kw",
     [
-        ("http://127.0.0.1:8765/?state=OTHER&code=c", "state_mismatch"),
-        ("http://127.0.0.1:8765/?state=S&error=access_denied", "consent_denied"),
-        ("http://127.0.0.1:8765/?state=S", "no_code"),
-        ("not a url", "state_mismatch"),
-        ("", "state_mismatch"),
+        {"client_email": None},
+        {"private_key": ""},
+        {"private_key": "-----BEGIN PRIVATE KEY-----\nnope\n-----END PRIVATE KEY-----\n"},
+        {"token_uri": "https://evil.example/token"},
     ],
 )
-def test_parse_redirect_errors(pasted, word):
-    with pytest.raises(oauth.ConsentError) as exc:
-        oauth.parse_redirect(pasted, "S")
-    assert exc.value.code == word
-    assert pasted not in str(exc.value) or pasted == ""
+def test_read_key_file_bad_content(tmp_path, kw):
+    with pytest.raises(errors.GoogleError) as exc:
+        sa.read_key_file(write_key(tmp_path, **kw))
+    assert exc.value.code == "bad_key_file"
 
 
-# ---- client file -------------------------------------------------------------------------------
+def test_read_key_file_not_an_object(tmp_path):
+    p = tmp_path / "k.json"
+    p.write_text("[1]")
+    with pytest.raises(errors.GoogleError):
+        sa.read_key_file(p)
 
 
-def test_client_file_installed_and_web(tmp_path):
-    for key in ("installed", "web"):
-        p = tmp_path / f"{key}.json"
-        p.write_text(json.dumps({key: {"client_id": "a", "client_secret": "b", "token_uri": "x"}}))
-        assert oauth.read_client_file(p) == oauth.ClientInfo("a", "b")
+# ---- assertion ---------------------------------------------------------------------------------
 
 
-def test_client_file_invalid(tmp_path):
-    p = tmp_path / "c.json"
-    p.write_text("{}")
-    with pytest.raises(oauth.ConsentError):
-        oauth.read_client_file(p)
-    with pytest.raises(oauth.ConsentError):
-        oauth.read_client_file(tmp_path / "missing.json")
+def test_assertion_header_claims_and_signature():
+    jwt = sa.build_assertion(make_key(), NOW)
+    h, c, s = jwt.split(".")
+    assert "=" not in jwt
+    assert json.loads(b64d(h)) == {"alg": "RS256", "typ": "JWT", "kid": KEY_ID}
+    claims = json.loads(b64d(c))
+    assert claims == {
+        "iss": EMAIL,
+        "scope": "https://www.googleapis.com/auth/calendar.events",
+        "aud": "https://oauth2.googleapis.com/token",
+        "iat": int(NOW.timestamp()),
+        "exp": int(NOW.timestamp()) + 3600,
+    }
+    assert "sub" not in claims
+    _PRIVATE.public_key().verify(b64d(s), f"{h}.{c}".encode(), padding.PKCS1v15(), hashes.SHA256())
 
 
-# ---- code exchange -----------------------------------------------------------------------------
+# ---- tokens ------------------------------------------------------------------------------------
 
 
-def exchange(body, status=200):
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["url"] = str(request.url)
-        seen["form"] = parse_qs(request.content.decode())
-        return httpx.Response(status, json=body)
-
-    return seen, lambda: oauth.exchange_code(http_with(handler), CLIENT, "the-code", "ver1f1er")
-
-
-def test_exchange_ok_sends_pkce_verifier():
-    seen, run = exchange(
-        {"refresh_token": SECRET_TOKEN, "scope": f"{oauth.SCOPE_READ} {oauth.SCOPE_WRITE}"}
-    )
-    grant = run()
-    assert grant.refresh_token == SECRET_TOKEN
-    assert set(grant.scopes) == set(oauth.SCOPES)
-    assert seen["url"] == oauth.TOKEN_URL
-    assert seen["form"]["code_verifier"] == ["ver1f1er"]
-    assert seen["form"]["grant_type"] == ["authorization_code"]
-
-
-def test_exchange_without_refresh_token():
-    _, run = exchange({"access_token": "x", "scope": " ".join(oauth.SCOPES)})
-    with pytest.raises(oauth.ConsentError) as exc:
-        run()
-    assert exc.value.code == "no_refresh_token"
-
-
-def test_exchange_missing_scope():
-    _, run = exchange({"refresh_token": SECRET_TOKEN, "scope": oauth.SCOPE_WRITE})
-    with pytest.raises(oauth.ConsentError) as exc:
-        run()
-    assert exc.value.code == "missing_scope"
-    assert SECRET_TOKEN not in str(exc.value)
-
-
-def test_exchange_rejected_code_gives_error_word_only():
-    _, run = exchange({"error": "invalid_grant", "error_description": "secret text"}, status=400)
-    with pytest.raises(oauth.ConsentError) as exc:
-        run()
-    assert exc.value.code == "invalid_grant"
-
-
-# ---- token file --------------------------------------------------------------------------------
-
-
-def test_token_file_is_0600_atomic_and_has_no_access_token(tmp_path):
-    path = tmp_path / "google_token.json"
-    grant = oauth.Grant(SECRET_TOKEN, tuple(oauth.SCOPES))
-    oauth.write_token_file(path, grant, lambda: NOW)
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    data = json.loads(path.read_text())
-    assert set(data) == {"refresh_token", "scopes", "created_at"}
-    assert data["refresh_token"] == SECRET_TOKEN
-    assert os.listdir(tmp_path) == ["google_token.json"]  # no temp file left
-    oauth.write_token_file(path, oauth.Grant("rt2", tuple(oauth.SCOPES)), lambda: NOW)
-    assert oauth.read_refresh_token(path) == "rt2"
-    assert os.listdir(tmp_path) == ["google_token.json"]
-
-
-def test_read_refresh_token_missing_file(tmp_path):
-    with pytest.raises(oauth.AuthExpired):
-        oauth.read_refresh_token(tmp_path / "nope.json")
-
-
-# ---- refresh and caching -----------------------------------------------------------------------
-
-
-def test_token_source_caches_until_shortly_before_expiry():
+def test_token_request_form_and_caching():
     calls = []
     clock = [1000.0]
 
@@ -192,10 +156,13 @@ def test_token_source_caches_until_shortly_before_expiry():
         calls.append(parse_qs(request.content.decode()))
         return token_ok(request)
 
-    ts = oauth.TokenSource(http_with(handler), CLIENT, SECRET_TOKEN, clock=lambda: clock[0])
+    ts = sa.ServiceAccountTokens(http_with(handler), make_key(), clock=lambda: clock[0])
     assert ts.get() == ACCESS and ts.get() == ACCESS
-    assert len(calls) == 1 and calls[0]["grant_type"] == ["refresh_token"]
-    clock[0] += 3600 - oauth.EXPIRY_MARGIN - 1
+    assert len(calls) == 1
+    assert calls[0]["grant_type"] == ["urn:ietf:params:oauth:grant-type:jwt-bearer"]
+    assert set(calls[0]) == {"grant_type", "assertion"}  # no sub, no client secret
+    assert calls[0]["assertion"][0].count(".") == 2
+    clock[0] += 3600 - sa.EXPIRY_MARGIN - 1
     ts.get()
     assert len(calls) == 1
     clock[0] += 2
@@ -205,27 +172,70 @@ def test_token_source_caches_until_shortly_before_expiry():
     assert len(calls) == 3
 
 
-def test_token_source_invalid_grant_is_auth_expired():
-    def handler(request):
-        return httpx.Response(400, json={"error": "invalid_grant"})
-
-    with pytest.raises(oauth.AuthExpired) as exc:
-        oauth.TokenSource(http_with(handler), CLIENT, SECRET_TOKEN).get()
-    assert exc.value.code == "invalid_grant"
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(400, json={"error": "invalid_grant"}),
+        httpx.Response(401),
+    ],
+)
+def test_token_denied_is_auth_expired(response):
+    with pytest.raises(errors.AuthExpired) as exc:
+        sa.ServiceAccountTokens(http_with(lambda r: response), make_key()).get()
+    assert exc.value.code == "token_denied"
 
 
 @pytest.mark.parametrize("status", [429, 500, 503])
-def test_token_source_server_trouble_is_temporary(status):
-    with pytest.raises(oauth.GoogleTemporary):
-        oauth.TokenSource(http_with(lambda r: httpx.Response(status)), CLIENT, SECRET_TOKEN).get()
+def test_token_server_trouble_is_temporary(status):
+    with pytest.raises(errors.GoogleTemporary):
+        sa.ServiceAccountTokens(http_with(lambda r: httpx.Response(status)), make_key()).get()
 
 
-def test_token_source_network_error_is_temporary():
-    def handler(request):
+def test_token_network_error_and_bad_answer_are_temporary():
+    def boom(request):
         raise httpx.ConnectError("boom")
 
-    with pytest.raises(oauth.GoogleTemporary):
-        oauth.TokenSource(http_with(handler), CLIENT, SECRET_TOKEN).get()
+    with pytest.raises(errors.GoogleTemporary):
+        sa.ServiceAccountTokens(http_with(boom), make_key()).get()
+    with pytest.raises(errors.GoogleTemporary):
+        sa.ServiceAccountTokens(
+            http_with(lambda r: httpx.Response(200, json={"x": 1})), make_key()
+        ).get()
+
+
+# ---- enable rules ------------------------------------------------------------------------------
+
+
+def test_calendar_enabled_rules(tmp_path):
+    path = write_key(tmp_path)
+    assert sa.calendar_enabled(path, CAL) == (True, "ok")
+    assert sa.calendar_enabled(path, CAL, jobs_enabled=False) == (False, "jobs_off")
+    assert sa.calendar_enabled(str(tmp_path / "x.json"), CAL) == (False, "no_key_file")
+    assert sa.calendar_enabled(path, "") == (False, "calendar_id_missing")
+    assert sa.calendar_enabled(path, " Primary ") == (False, "calendar_id_primary")
+
+
+def test_google_enabled_logs_one_line(tmp_path, caplog):
+    from secondbrain.config import Settings
+    from secondbrain.main import _google_enabled
+
+    settings = Settings(
+        postgres_db="d",
+        postgres_user="u",
+        postgres_password="p",
+        google_service_account_file=write_key(tmp_path),
+        google_calendar_id=CAL,
+    )
+    with caplog.at_level(logging.INFO, logger="secondbrain.main"):
+        assert _google_enabled(settings) is True
+    assert [r.getMessage() for r in caplog.records] == ["google calendar: enabled"]
+    caplog.clear()
+    off = settings.model_copy(update={"google_calendar_id": ""})
+    with caplog.at_level(logging.INFO, logger="secondbrain.main"):
+        assert _google_enabled(off) is False
+    assert [r.getMessage() for r in caplog.records] == [
+        "google calendar: disabled (calendar_id_missing)"
+    ]
 
 
 # ---- event body --------------------------------------------------------------------------------
@@ -289,21 +299,27 @@ def test_body_location_then_organisation():
     assert body(location="  ", organisation=None).get("location") is None
 
 
-# ---- calendar insert ---------------------------------------------------------------------------
+def test_body_default_end_is_sixty_real_minutes_across_dst():
+    # 2027-03-28 01:30 Berlin (CET) + 60 min = 03:30 CEST (the clock skips 02:00-03:00)
+    start = datetime(2027, 3, 28, 0, 30, tzinfo=UTC)
+    assert body(starts_at=start)["end"]["dateTime"] == "2027-03-28T03:30:00+02:00"
 
 
-def make_client(insert_handler, calls=None):
+# ---- calendar insert and check -----------------------------------------------------------------
+
+
+def make_client(api_handler, calls=None):
     def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url) == oauth.TOKEN_URL:
+        if str(request.url) == sa.TOKEN_URL:
             if calls is not None:
                 calls.append("token")
             return token_ok(request)
         if calls is not None:
-            calls.append("insert")
-        return insert_handler(request)
+            calls.append("api")
+        return api_handler(request)
 
     http = http_with(handler)
-    return CalendarClient(http, oauth.TokenSource(http, CLIENT, SECRET_TOKEN))
+    return CalendarClient(http, sa.ServiceAccountTokens(http, make_key()))
 
 
 def test_insert_created_sends_bearer_and_body():
@@ -339,7 +355,7 @@ def test_insert_409_is_already_exists():
 
 @pytest.mark.parametrize("status", [429, 500, 503])
 def test_insert_server_trouble_is_temporary(status):
-    with pytest.raises(oauth.GoogleTemporary):
+    with pytest.raises(errors.GoogleTemporary):
         make_client(lambda r: httpx.Response(status)).insert("primary", "e", {})
 
 
@@ -347,21 +363,65 @@ def test_insert_network_error_is_temporary():
     def ins(request):
         raise httpx.ReadTimeout("slow")
 
-    with pytest.raises(oauth.GoogleTemporary):
+    with pytest.raises(errors.GoogleTemporary):
         make_client(ins).insert("primary", "e", {})
 
 
 def test_insert_401_refreshes_once_then_expires():
     calls = []
-    with pytest.raises(oauth.AuthExpired):
+    with pytest.raises(errors.AuthExpired):
         make_client(lambda r: httpx.Response(401), calls).insert("primary", "e", {})
-    assert calls == ["token", "insert", "token", "insert"]
+    assert calls == ["token", "api", "token", "api"]
 
 
 def test_insert_401_then_ok_after_refresh():
     answers = iter([httpx.Response(401), httpx.Response(200, json={"id": "e"})])
     res = make_client(lambda r: next(answers)).insert("primary", "e", {})
     assert res.created
+
+
+def test_insert_403_rate_limit_is_temporary_other_403_is_auth():
+    limited = {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}
+    with pytest.raises(errors.GoogleTemporary):
+        make_client(lambda r: httpx.Response(403, json=limited)).insert("primary", "e", {})
+    denied = {"error": {"errors": [{"reason": "insufficientPermissions"}]}}
+    with pytest.raises(errors.AuthExpired):
+        make_client(lambda r: httpx.Response(403, json=denied)).insert("primary", "e", {})
+    with pytest.raises(errors.AuthExpired):
+        make_client(lambda r: httpx.Response(403, text="nope")).insert("primary", "e", {})
+
+
+def test_check_ok_gets_the_calendar():
+    seen = {}
+
+    def api(request):
+        seen["method"], seen["path"] = request.method, request.url.raw_path.decode()
+        return httpx.Response(200, json={"id": CAL, "summary": "Private name"})
+
+    assert make_client(api).check(CAL) is None
+    assert seen == {"method": "GET", "path": "/calendar/v3/calendars/owner%40example.org"}
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_check_not_shared(status):
+    with pytest.raises(errors.GoogleError) as exc:
+        make_client(lambda r: httpx.Response(status, json={})).check(CAL)
+    assert exc.value.code == "calendar_not_shared"
+
+
+def test_check_rate_limit_and_5xx_are_temporary():
+    limited = {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}
+    with pytest.raises(errors.GoogleTemporary):
+        make_client(lambda r: httpx.Response(403, json=limited)).check(CAL)
+    with pytest.raises(errors.GoogleTemporary):
+        make_client(lambda r: httpx.Response(503)).check(CAL)
+
+
+def test_check_401_refreshes_once():
+    calls = []
+    with pytest.raises(errors.AuthExpired):
+        make_client(lambda r: httpx.Response(401), calls).check(CAL)
+    assert calls == ["token", "api", "token", "api"]
 
 
 # ---- push job ----------------------------------------------------------------------------------
@@ -419,9 +479,7 @@ class FakeCalendar:
 
 
 def handler_for(repo, cal, replies):
-    return CalendarPushHandler(
-        repo, cal, lambda m, t: replies.append((m, t)), "primary", TZ, lambda: NOW
-    )
+    return CalendarPushHandler(repo, cal, lambda m, t: replies.append((m, t)), CAL, TZ, lambda: NOW)
 
 
 def test_push_creates_and_stores_ids():
@@ -432,7 +490,7 @@ def test_push_creates_and_stores_ids():
     handler_for(repo, cal, [])({"event_id": str(EVENT_ID)})
     assert cal.calls[0][1] == EVENT_ID.hex
     assert cal.calls[0][2]["description"].startswith("Bring: pen")
-    assert repo.synced == [(EVENT_ID, "primary", EVENT_ID.hex, '"e"', NOW)]
+    assert repo.synced == [(EVENT_ID, CAL, EVENT_ID.hex, '"e"', NOW)]
 
 
 def test_push_409_is_done_without_etag():
@@ -465,7 +523,7 @@ def test_push_missing_event_and_bad_payload_are_permanent():
 
 
 def test_push_temporary_error_is_retried():
-    cal = FakeCalendar(error=oauth.GoogleTemporary("http_503"))
+    cal = FakeCalendar(error=errors.GoogleTemporary("http_503"))
     with pytest.raises(JobError) as exc:
         handler_for(FakePushRepo(view()), cal, [])({"event_id": str(EVENT_ID)})
     assert not isinstance(exc.value, PermanentJobError) and exc.value.reason == "http_503"
@@ -473,16 +531,17 @@ def test_push_temporary_error_is_retried():
 
 def test_push_auth_lost_is_permanent_with_one_message():
     replies = []
-    cal = FakeCalendar(error=oauth.AuthExpired("invalid_grant"))
+    cal = FakeCalendar(error=errors.AuthExpired("token_denied"))
     with pytest.raises(PermanentJobError) as exc:
         handler_for(FakePushRepo(view()), cal, replies)({"event_id": str(EVENT_ID)})
     assert exc.value.reason == "google_auth"
     assert replies == [(MESSAGE_ID, AUTH_MESSAGE)]
+    assert "access denied" in AUTH_MESSAGE
 
 
 def test_push_auth_lost_within_24h_sends_no_second_message():
     replies = []
-    cal = FakeCalendar(error=oauth.AuthExpired("invalid_grant"))
+    cal = FakeCalendar(error=errors.AuthExpired("token_denied"))
     with pytest.raises(PermanentJobError):
         handler_for(FakePushRepo(view(), notice_due=False), cal, replies)(
             {"event_id": str(EVENT_ID)}
@@ -495,7 +554,7 @@ def test_push_auth_reply_failure_does_not_hide_the_permanent_error():
         raise RuntimeError("down")
 
     h = CalendarPushHandler(
-        FakePushRepo(view()), FakeCalendar(error=oauth.AuthExpired("x")), broken, "primary", TZ
+        FakePushRepo(view()), FakeCalendar(error=errors.AuthExpired("x")), broken, CAL, TZ
     )
     with pytest.raises(PermanentJobError):
         h({"event_id": str(EVENT_ID)})
@@ -509,22 +568,29 @@ def test_push_logs_hold_no_title_token_or_body(caplog):
     with caplog.at_level(logging.DEBUG):
         handler_for(repo, cal, [])({"event_id": str(EVENT_ID)})
         with pytest.raises(PermanentJobError):
-            handler_for(repo, FakeCalendar(error=oauth.AuthExpired("invalid_grant")), [])(
+            handler_for(repo, FakeCalendar(error=errors.AuthExpired("token_denied")), [])(
                 {"event_id": str(EVENT_ID)}
             )
     text = caplog.text
     assert "Very Private Title" not in text and "secret thing" not in text
-    assert SECRET_TOKEN not in text and ACCESS not in text
+    assert ACCESS not in text
 
 
-def test_calendar_insert_logs_no_body_or_token(caplog):
-    def ins(request):
+def test_calendar_logs_hold_no_secrets(caplog):
+    captured = []
+
+    def api(request):
+        captured.append(request)
         return httpx.Response(200, json={"id": "e"})
 
-    with caplog.at_level(logging.DEBUG, logger="secondbrain"):
-        make_client(ins).insert("me@example.org", "e1", {"summary": "Very Private Title"})
-    assert "Very Private Title" not in caplog.text
-    assert ACCESS not in caplog.text and "me@example.org" not in caplog.text
+    with caplog.at_level(logging.DEBUG):
+        client = make_client(api)
+        client.insert(CAL, "e1", {"summary": "Very Private Title"})
+        client.check(CAL)
+    text = caplog.text
+    assert "Very Private Title" not in text
+    assert ACCESS not in text and CAL not in text
+    assert EMAIL not in text and "PRIVATE KEY" not in text and PEM not in text
 
 
 def test_httpx_loggers_are_pinned_to_warning():
@@ -552,80 +618,71 @@ def test_saved_reply_google_note():
 # ---- CLI ---------------------------------------------------------------------------------------
 
 
-def write_client(tmp_path):
-    p = tmp_path / "client.json"
-    p.write_text(json.dumps({"installed": {"client_id": "cid", "client_secret": "cs"}}))
-    return str(p)
+def run_check(tmp_path, capsys, handler, *, calendar_id=CAL, key=None):
+    files = (key if key is not None else write_key(tmp_path), calendar_id)
+    rc = cli.main(["google-check"], google_http=http_with(handler), google_files=files)
+    return rc, capsys.readouterr().out
 
 
-def run_auth(tmp_path, capsys, answer_for, handler):
-    """Runs `google-auth`; returns (exit code, token path, everything printed)."""
-    token = tmp_path / "token.json"
-    printed: list[str] = []
-
-    def ask(prompt):
-        printed.append(capsys.readouterr().out)
-        return answer_for(printed[-1])
-
-    rc = cli.main(
-        ["google-auth"],
-        google_http=http_with(handler),
-        google_files=(write_client(tmp_path), str(token)),
-        ask=ask,
-    )
-    return rc, token, "".join(printed) + capsys.readouterr().out
+def api_ok(request):
+    if str(request.url) == sa.TOKEN_URL:
+        return token_ok(request)
+    return httpx.Response(200, json={"id": CAL})
 
 
-def state_of(printed: str) -> str:
-    url = next(line for line in printed.splitlines() if line.startswith(oauth.AUTH_URL))
-    return parse_qs(urlsplit(url).query)["state"][0]
+def test_cli_google_check_ok(tmp_path, capsys):
+    rc, out = run_check(tmp_path, capsys, api_ok)
+    assert (rc, out) == (0, "ok\n")
 
 
-def test_cli_google_auth_signs_in(tmp_path, capsys):
-    def handler(request):
-        return httpx.Response(
-            200, json={"refresh_token": SECRET_TOKEN, "scope": " ".join(oauth.SCOPES)}
-        )
-
-    rc, token, out = run_auth(
-        tmp_path,
-        capsys,
-        lambda printed: f"http://127.0.0.1:8765/?state={state_of(printed)}&code=abc-code",
-        handler,
-    )
-    assert rc == 0
-    assert "Google Calendar: signed in, scopes ok." in out
-    assert SECRET_TOKEN not in out and "abc-code" not in out
-    assert stat.S_IMODE(os.stat(token).st_mode) == 0o600
-
-
-def test_cli_google_auth_wrong_state_writes_nothing(tmp_path, capsys):
-    rc, token, out = run_auth(
-        tmp_path,
-        capsys,
-        lambda printed: "http://127.0.0.1:8765/?state=bad&code=abc",
-        lambda r: None,
-    )
-    assert rc == 2 and not token.exists()
-    assert "state_mismatch" in out
-
-
-def test_cli_google_check_ok_and_invalid_grant(tmp_path, capsys):
-    token = tmp_path / "token.json"
-    oauth.write_token_file(token, oauth.Grant(SECRET_TOKEN, oauth.SCOPES), lambda: NOW)
-    files = (write_client(tmp_path), str(token))
-    assert (
-        cli.main(["google-auth", "--check"], google_http=http_with(token_ok), google_files=files)
-        == 0
-    )
-    assert capsys.readouterr().out.strip() == "ok"
-
-    def bad(request):
+def test_cli_google_check_all_failure_words(tmp_path, capsys):
+    def denied(request):
         return httpx.Response(400, json={"error": "invalid_grant"})
 
-    assert cli.main(["google-auth", "--check"], google_http=http_with(bad), google_files=files) == 1
-    out = capsys.readouterr().out
-    assert out.strip() == "invalid_grant" and SECRET_TOKEN not in out
+    def not_shared(request):
+        if str(request.url) == sa.TOKEN_URL:
+            return token_ok(request)
+        return httpx.Response(404, json={})
+
+    def down(request):
+        return httpx.Response(503)
+
+    def offline(request):
+        raise httpx.ConnectError("x")
+
+    cases = [
+        (denied, {}, "token_denied"),
+        (not_shared, {}, "calendar_not_shared"),
+        (down, {}, "network"),
+        (offline, {}, "network"),
+        (api_ok, {"calendar_id": ""}, "calendar_id_missing"),
+        (api_ok, {"calendar_id": "primary"}, "calendar_id_missing"),
+        (api_ok, {"key": str(tmp_path / "missing.json")}, "no_key_file"),
+    ]
+    for handler, kw, word in cases:
+        rc, out = run_check(tmp_path, capsys, handler, **kw)
+        assert (rc, out.strip()) == (1, word)
+    bad = tmp_path / "bad.json"
+    bad.write_text("nope")
+    rc, out = run_check(tmp_path, capsys, api_ok, key=str(bad))
+    assert (rc, out.strip()) == (1, "bad_key_file")
+
+
+def test_cli_google_check_prints_no_secret(tmp_path, capsys, caplog):
+    seen = []
+
+    def handler(request):
+        if str(request.url) == sa.TOKEN_URL:
+            seen.append(request.content.decode())
+        return api_ok(request)
+
+    with caplog.at_level(logging.DEBUG):
+        rc, out = run_check(tmp_path, capsys, handler)
+    assert rc == 0 and seen
+    assembled = out + caplog.text
+    assertion = parse_qs(seen[0])["assertion"][0]
+    for secret in (PEM, EMAIL, assertion, ACCESS, "PRIVATE KEY"):
+        assert secret not in assembled
 
 
 class FakeBackfill:
@@ -641,9 +698,7 @@ class FakeBackfill:
 
 
 def test_cli_backfill_counts_and_dry_run(tmp_path, capsys):
-    token = tmp_path / "token.json"
-    token.write_text("{}")
-    files = (str(tmp_path / "c.json"), str(token))
+    files = (write_key(tmp_path), CAL)
     repo = FakeBackfill(3)
     assert (
         cli.main(["calendar-push-backfill", "--dry-run"], google_files=files, push_repo=repo) == 0
@@ -653,75 +708,67 @@ def test_cli_backfill_counts_and_dry_run(tmp_path, capsys):
     assert capsys.readouterr().out.startswith("3 queued") and repo.enqueued == 3
 
 
-def test_cli_backfill_refuses_without_token_file(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("calendar_id", "reason"), [("", "calendar_id_missing"), ("primary", "calendar_id_primary")]
+)
+def test_cli_backfill_refuses_when_disabled(tmp_path, capsys, calendar_id, reason):
     repo = FakeBackfill(3)
-    files = (str(tmp_path / "c.json"), str(tmp_path / "missing.json"))
+    files = (write_key(tmp_path), calendar_id)
     assert cli.main(["calendar-push-backfill"], google_files=files, push_repo=repo) == 2
-    assert repo.enqueued == 0 and "not enabled" in capsys.readouterr().out
+    assert repo.enqueued == 0 and reason in capsys.readouterr().out
 
 
-def test_insert_403_rate_limit_is_temporary_other_403_is_auth():
-    limited = {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}
-    with pytest.raises(oauth.GoogleTemporary):
-        make_client(lambda r: httpx.Response(403, json=limited)).insert("primary", "e", {})
-    denied = {"error": {"errors": [{"reason": "insufficientPermissions"}]}}
-    with pytest.raises(oauth.AuthExpired):
-        make_client(lambda r: httpx.Response(403, json=denied)).insert("primary", "e", {})
-    with pytest.raises(oauth.AuthExpired):
-        make_client(lambda r: httpx.Response(403, text="nope")).insert("primary", "e", {})
+def test_cli_backfill_refuses_without_key_file(tmp_path, capsys):
+    repo = FakeBackfill(3)
+    files = (str(tmp_path / "missing.json"), CAL)
+    assert cli.main(["calendar-push-backfill"], google_files=files, push_repo=repo) == 2
+    assert repo.enqueued == 0 and "no_key_file" in capsys.readouterr().out
 
 
-def test_body_default_end_is_sixty_real_minutes_across_dst():
-    # 2027-03-28 01:30 Berlin (CET) + 60 min = 03:30 CEST (the clock skips 02:00-03:00)
-    start = datetime(2027, 3, 28, 0, 30, tzinfo=UTC)
-    assert body(starts_at=start)["end"]["dateTime"] == "2027-03-28T03:30:00+02:00"
+# ---- lazy client in main -----------------------------------------------------------------------
 
 
-def test_lazy_calendar_rereads_token_file_after_auth_loss(tmp_path, monkeypatch):
+def _settings(key_file):
     from secondbrain.config import Settings
-    from secondbrain.main import _LazyCalendar
 
-    client_file = write_client(tmp_path)
-    token_file = tmp_path / "token.json"
-    oauth.write_token_file(token_file, oauth.Grant("old", oauth.SCOPES), lambda: NOW)
-    settings = Settings(
+    return Settings(
         postgres_db="d",
         postgres_user="u",
         postgres_password="p",
-        google_client_secret_file=client_file,
-        google_token_file=str(token_file),
+        google_service_account_file=str(key_file),
+        google_calendar_id=CAL,
     )
+
+
+def test_lazy_calendar_rereads_key_file_after_auth_loss(tmp_path, monkeypatch):
+    from secondbrain.main import _LazyCalendar
+
+    key_file = tmp_path / "key.json"
+    key_file.write_text(json.dumps(key_data(client_email="old@example.iam")))
     seen: list[str] = []
 
     def fake_get(self, force=False):
-        seen.append(self._refresh)
-        if self._refresh == "old":
-            raise oauth.AuthExpired("invalid_grant")
+        seen.append(self._key.client_email)
+        if self._key.client_email == "old@example.iam":
+            raise errors.AuthExpired("token_denied")
         return "access"
 
-    monkeypatch.setattr(oauth.TokenSource, "get", fake_get)
-    lazy = _LazyCalendar(settings)
-    with pytest.raises(oauth.AuthExpired):
+    monkeypatch.setattr(sa.ServiceAccountTokens, "get", fake_get)
+    lazy = _LazyCalendar(_settings(key_file))
+    with pytest.raises(errors.AuthExpired):
         lazy.insert("primary", "e", {})
-    oauth.write_token_file(token_file, oauth.Grant("new", oauth.SCOPES), lambda: NOW)
+    key_file.write_text(json.dumps(key_data(client_email="new@example.iam")))
     monkeypatch.setattr(httpx.Client, "post", lambda *a, **k: httpx.Response(200, json={"id": "e"}))
     assert lazy.insert("primary", "e", {}).created
-    assert seen == ["old", "new"]
+    assert seen == ["old@example.iam", "new@example.iam"]
 
 
-def test_lazy_calendar_bad_client_file_is_auth_expired(tmp_path):
-    from secondbrain.config import Settings
+def test_lazy_calendar_bad_key_file_is_auth_expired(tmp_path):
     from secondbrain.main import _LazyCalendar
 
-    settings = Settings(
-        postgres_db="d",
-        postgres_user="u",
-        postgres_password="p",
-        google_client_secret_file=str(tmp_path / "missing.json"),
-        google_token_file=str(tmp_path / "token.json"),
-    )
-    with pytest.raises(oauth.AuthExpired):
-        _LazyCalendar(settings).insert("primary", "e", {})
+    with pytest.raises(errors.AuthExpired) as exc:
+        _LazyCalendar(_settings(tmp_path / "missing.json")).insert("primary", "e", {})
+    assert exc.value.code == "no_key_file"
 
 
 def test_auth_error_string_matches_the_runner_format():
@@ -757,6 +804,6 @@ def test_google_settings_defaults():
     from secondbrain.config import Settings
 
     f = Settings.model_fields
-    assert f["google_client_secret_file"].default == "/run/sb-secrets/google_client_secret.json"
-    assert f["google_token_file"].default == "/run/sb-secrets/google_token.json"
-    assert f["google_calendar_id"].default == "primary"
+    assert f["google_service_account_file"].default == "/run/sb-secrets/google_service_account.json"
+    assert f["google_calendar_id"].default == ""
+    assert "google_token_file" not in f and "google_client_secret_file" not in f
