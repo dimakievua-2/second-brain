@@ -73,14 +73,18 @@ def _google_enabled(settings: Settings) -> bool:
 
 class _LazyCalendar:
     """Reads the key file on the first push, so a bad file fails the job (and tells the owner)
-    instead of keeping the handler out of the registry. Failures are not cached."""
+    instead of keeping the handler out of the registry. Failures are not cached.
+
+    One instance serves the push handler (`insert`) and the capture handler (`list_events`). Thread
+    model: the job runner has ONE worker thread (`job-runner`), so both handlers run one after the
+    other and the shared client needs no lock. Do not call it from another thread."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client = None
         self._http = None
 
-    def insert(self, calendar_id: str, event_id: str, body: dict):  # noqa: ANN201
+    def _get_client(self):  # noqa: ANN202
         import httpx
 
         from secondbrain.modules.google.calendar import CalendarClient
@@ -93,13 +97,37 @@ class _LazyCalendar:
             except GoogleError as exc:  # unusable key file = access problem
                 raise AuthExpired(exc.code) from None
             self._http = httpx.Client()
-            self._client = CalendarClient(self._http, ServiceAccountTokens(self._http, key))
-        try:
-            return self._client.insert(calendar_id, event_id, body)
-        except AuthExpired:
+            self._client = CalendarClient(
+                self._http,
+                ServiceAccountTokens(self._http, key),
+                self._settings.app_timezone,
+            )
+        return self._client
+
+    def _reset(self) -> None:
+        if self._http is not None:
             self._http.close()
-            self._http = None
-            self._client = None  # re-read the key file next time: a new key works at once
+        self._http = None
+        self._client = None  # re-read the key file next time: a new key works at once
+
+    def insert(self, calendar_id: str, event_id: str, body: dict):  # noqa: ANN201
+        from secondbrain.modules.google.errors import AuthExpired
+
+        client = self._get_client()
+        try:
+            return client.insert(calendar_id, event_id, body)
+        except AuthExpired:
+            self._reset()
+            raise
+
+    def list_events(self, calendar_id: str, start_utc, end_utc):  # noqa: ANN001, ANN201
+        from secondbrain.modules.google.errors import AuthExpired
+
+        client = self._get_client()
+        try:
+            return client.list_events(calendar_id, start_utc, end_utc)
+        except AuthExpired:
+            self._reset()
             raise
 
 
@@ -190,6 +218,7 @@ def _start_jobs(
         ocr_max_pages=settings.ocr_max_pages,
         slice_seconds=settings.extract_slice_seconds,
     )
+    calendar = _LazyCalendar(settings) if google else None  # shared; see its docstring
     capture = CaptureHandler(
         SqlCaptureRepo(factory, calendar_push=google),
         OllamaClient(
@@ -203,6 +232,8 @@ def _start_jobs(
         settings.app_timezone,
         doc_max_chars=settings.capture_doc_max_chars,
         num_ctx=settings.ollama_num_ctx,
+        google_reader=calendar,  # type: ignore[arg-type]
+        google_calendar_id=settings.google_calendar_id,
     )
     reminders = SendReminderHandler(SqlEventRepo(factory), reply, settings.app_timezone)
     registry = {
@@ -217,7 +248,7 @@ def _start_jobs(
 
         push = CalendarPushHandler(
             SqlPushRepo(factory),
-            _LazyCalendar(settings),  # type: ignore[arg-type]
+            calendar,  # type: ignore[arg-type]
             reply,
             settings.google_calendar_id,
             settings.app_timezone,

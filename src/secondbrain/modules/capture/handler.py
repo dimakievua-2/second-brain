@@ -11,10 +11,10 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
@@ -39,12 +39,17 @@ from secondbrain.modules.capture.repo import (
     repair_stuck,
 )
 from secondbrain.modules.capture.words import classify_reply
-from secondbrain.modules.events.plan import plan_reminders
-from secondbrain.modules.events.query import bounds_utc, question_range
-from secondbrain.modules.events.repo import AGENDA_LIMIT
+from secondbrain.modules.events.merge import clashes, merge_agenda
+from secondbrain.modules.events.plan import PlannedReminder, plan_reminders
+from secondbrain.modules.events.query import ClashItem, Range, bounds_utc, question_range
+from secondbrain.modules.events.repo import AGENDA_LIMIT, CLASH_DEFAULT_DURATION
 from secondbrain.modules.events.texts import agenda_text
+from secondbrain.modules.google.errors import GoogleError
 from secondbrain.modules.jobs.registry import JobContinue, JobError, JobKind, PermanentJobError
 from secondbrain.modules.jobs.store import JobRecord
+
+if TYPE_CHECKING:
+    from secondbrain.modules.google.calendar import ListResult
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +79,48 @@ class Extractor(Protocol):
     def chat_extract(self, model: str, messages: list[dict[str, str]]) -> ChatResult: ...
 
 
+class GoogleReader(Protocol):
+    """Reads the events of the configured Google calendar (see `google.calendar.CalendarClient`)."""
+
+    def list_events(
+        self, calendar_id: str, start_utc: datetime, end_utc: datetime
+    ) -> ListResult: ...
+
+
+@dataclass(frozen=True)
+class CardInputs:
+    """The pure result of merge + resolve + reminder planning for a CREATE/UPDATE card."""
+
+    extraction: Extraction
+    resolved: ResolvedWhen | None
+    needs: str | None
+    starts: datetime | None
+    ends: datetime | None
+    all_day: bool
+    planned: list[PlannedReminder] | None
+
+    def clash_window(self, now: datetime) -> tuple[datetime, datetime] | None:
+        """`[start, end)` to check for clashes: only a resolved, timed, future draft. End = the
+        draft's end or start + 60 absolute minutes (the rule of the Google push)."""
+        if self.starts is None or self.all_day or self.needs is not None or self.starts <= now:
+            return None
+        if self.ends is not None and self.ends > self.starts:
+            return self.starts, self.ends
+        return self.starts, self.starts.astimezone(UTC) + CLASH_DEFAULT_DURATION
+
+
+@dataclass(frozen=True)
+class Prefetch:
+    """What was computed before the transaction (the Google call is never inside it)."""
+
+    rng: Range | None = None  # question
+    bounds: tuple[datetime, datetime] | None = None  # question
+    card: CardInputs | None = None  # CREATE / UPDATE
+    window: tuple[datetime, datetime] | None = None  # clash window of the card
+    google: ListResult | None = None  # None = not read, or the read failed
+    google_failed: bool = False  # a question's read failed: the answer carries the note
+
+
 class ExtractHandler:
     def __init__(
         self,
@@ -85,7 +132,11 @@ class ExtractHandler:
         now: Callable[[], datetime] = utcnow,
         doc_max_chars: int = DEFAULT_DOC_MAX_CHARS,
         num_ctx: int | None = None,
+        google_reader: GoogleReader | None = None,
+        google_calendar_id: str = "",
     ) -> None:
+        self._google = google_reader  # None = Google is off: no read, no clash line
+        self._google_calendar_id = google_calendar_id
         self._repo = repo
         self._client = client
         self._model = model
@@ -215,7 +266,9 @@ class ExtractHandler:
                     action = state.Action.NOTED
         logger.info("capture %s: action=%s", capture_id, action.value)
 
-        reply = self._finish(cap, draft, result.extraction, action, cap_file, draft_file)
+        # The Google read (network, up to 8 s) happens here, never inside a DB transaction.
+        pre = self._prefetch(cap, draft, result.extraction, action, cap_file, self._now())
+        reply = self._finish(cap, draft, result.extraction, action, cap_file, draft_file, pre)
         if reply is not None:
             self._say(cap.message_id, reply)
 
@@ -297,6 +350,67 @@ class ExtractHandler:
             return midnight.astimezone(UTC), None, True
         return resolved.start_utc, resolved.end_utc, False
 
+    def _card_inputs(
+        self,
+        action: state.Action,
+        draft: CaptureRow | None,
+        extraction: Extraction,
+        cap: CaptureRow,
+        now: datetime,
+    ) -> CardInputs:
+        """The pure part of a card: merged extraction, resolved time, reminders. No DB, no I/O."""
+        if action is state.Action.UPDATE and draft is not None:
+            try:
+                extraction = state.merge_update(
+                    Extraction.model_validate(draft.extraction), extraction
+                )
+            except ValidationError:
+                logger.warning("capture %s: stored extraction unreadable", cap.id)
+        resolved, needs = self._resolve(extraction, cap.received_at)
+        starts, ends, all_day = self._times(resolved)
+        planned = plan_reminders(starts, all_day, self._tz, now) if starts is not None else None
+        return CardInputs(extraction, resolved, needs, starts, ends, all_day, planned)
+
+    def _read_google(self, start_utc: datetime, end_utc: datetime) -> ListResult | None:
+        """One Google read. Any failure -> None (logged as a word); never raises, never notifies."""
+        assert self._google is not None
+        try:
+            found = self._google.list_events(self._google_calendar_id, start_utc, end_utc)
+        except GoogleError as exc:
+            logger.warning("google read: failed (%s)", exc.code)
+            return None
+        except Exception as exc:  # noqa: BLE001 - class name only: the read never fails the job
+            logger.warning("google read: failed (%s)", type(exc).__name__)
+            return None
+        logger.info("google read: items=%d truncated=%s", len(found.events), found.truncated)
+        return found
+
+    def _prefetch(
+        self,
+        cap: CaptureRow,
+        draft: CaptureRow | None,
+        extraction: Extraction,
+        action: state.Action,
+        cap_file: FileMeta | None,
+        now: datetime,
+    ) -> Prefetch:
+        """Everything `_finish` needs that is pure or comes from Google (before its transaction)."""
+        if action is state.Action.QUESTION:
+            if draft is not None or cap_file is not None:
+                return Prefetch()  # open draft / file: no agenda, no Google call
+            rng = question_range(extraction.when, cap.received_at, self._tz)
+            bounds = bounds_utc(rng, self._tz)
+            if self._google is None:
+                return Prefetch(rng=rng, bounds=bounds)
+            found = self._read_google(*bounds)
+            return Prefetch(rng=rng, bounds=bounds, google=found, google_failed=found is None)
+        if action not in (state.Action.CREATE, state.Action.UPDATE):
+            return Prefetch()
+        card_in = self._card_inputs(action, draft, extraction, cap, now)
+        window = card_in.clash_window(now) if self._google is not None else None
+        found = self._read_google(*window) if window is not None else None
+        return Prefetch(card=card_in, google=found, window=window)
+
     def _finish(
         self,
         cap: CaptureRow,
@@ -305,11 +419,14 @@ class ExtractHandler:
         action: state.Action,
         cap_file: FileMeta | None = None,
         draft_file: FileMeta | None = None,
+        pre: Prefetch | None = None,
     ) -> str | None:
         """Write the outcome in one transaction; returns the reply text (None = send nothing).
 
         A file capture that leads to no draft (`other`, question, nothing open) stays silent.
+        `pre` comes from `_prefetch` (computed before the transaction; no Google call in here).
         """
+        pre = pre or Prefetch()
         now = self._now()
         with self._repo.tx() as tx:
             current = tx.open_draft(cap.user_id)
@@ -339,25 +456,48 @@ class ExtractHandler:
                 if draft is not None:
                     # Correction mode copies the draft's `when`: the range would be wrong.
                     return card.REPLY_QUESTION_OPEN_DRAFT
-                rng = question_range(extraction.when, cap.received_at, self._tz)
-                start_utc, end_utc = bounds_utc(rng, self._tz)
+                assert pre.rng is not None and pre.bounds is not None
+                start_utc, end_utc = pre.bounds
                 items, total = tx.list_agenda(cap.user_id, start_utc, end_utc, AGENDA_LIMIT)
                 more = max(total - len(items), 0)
-                logger.info("capture %s: agenda events=%d more=%d", cap.id, len(items), more)
-                return agenda_text(rng, items, more, self._tz)
-
-            if action is state.Action.UPDATE and draft is not None:
-                try:
-                    extraction = state.merge_update(
-                        Extraction.model_validate(draft.extraction), extraction
+                more_unknown = False
+                if pre.google is not None:
+                    merged = merge_agenda(
+                        items,
+                        total,
+                        pre.google.events,
+                        pre.google.truncated,
+                        tx.own_google_ids(cap.user_id, start_utc, end_utc),
+                        start_utc,
+                        end_utc,
+                        AGENDA_LIMIT,
                     )
-                except ValidationError:
-                    logger.warning("capture %s: stored extraction unreadable", cap.id)
+                    items, more, more_unknown = merged.items, merged.more, merged.more_unknown
+                logger.info("capture %s: agenda events=%d more=%d", cap.id, len(items), more)
+                return agenda_text(
+                    pre.rng,
+                    items,
+                    more,
+                    self._tz,
+                    google_failed=pre.google_failed,
+                    more_unknown=more_unknown,
+                )
 
-            resolved, needs = self._resolve(extraction, cap.received_at)
-            starts, ends, all_day = self._times(resolved)
+            card_in = pre.card
+            assert card_in is not None  # `_prefetch` always builds it for CREATE / UPDATE
+            extraction, resolved, needs = card_in.extraction, card_in.resolved, card_in.needs
+            starts, ends, all_day, planned = (
+                card_in.starts,
+                card_in.ends,
+                card_in.all_day,
+                card_in.planned,
+            )
             data = extraction.model_dump(mode="json")
-            planned = plan_reminders(starts, all_day, self._tz, now) if starts is not None else None
+            clash: list[ClashItem] = []
+            if pre.window is not None:  # a timed future draft and Google is enabled
+                own = tx.timed_overlaps(cap.user_id, *pre.window)
+                found = pre.google.events if pre.google is not None else []
+                clash = clashes(*pre.window, own, found)
 
             if action is state.Action.UPDATE:
                 assert draft is not None
@@ -385,6 +525,7 @@ class ExtractHandler:
                     file_name=draft_file.name if draft_file else None,
                     reminders=planned,
                     timezone=self._tz,
+                    clash=clash,
                 )
 
             # CREATE (possibly replacing the open draft)
@@ -419,6 +560,7 @@ class ExtractHandler:
                 file_name=cap_file.name if cap_file else None,
                 reminders=planned,
                 timezone=self._tz,
+                clash=clash,
             )
 
     # ---- failure hook ----------------------------------------------------------------------

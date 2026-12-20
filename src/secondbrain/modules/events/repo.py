@@ -24,7 +24,7 @@ from secondbrain.db.models import (
 )
 from secondbrain.db.models.event import PREP_TEXT_MAX
 from secondbrain.modules.events.plan import PlannedReminder, plan_reminders
-from secondbrain.modules.events.query import AgendaItem
+from secondbrain.modules.events.query import AgendaItem, ClashItem
 from secondbrain.modules.events.texts import UNTITLED
 from secondbrain.modules.jobs.store import enqueue
 
@@ -125,6 +125,69 @@ def save_from_capture(
 # ---- agenda (read-only) ----------------------------------------------------------------------
 
 AGENDA_LIMIT = 15
+CLASH_DEFAULT_DURATION = timedelta(minutes=60)  # an own event without an end (as the Google push)
+
+
+def _overlap(user_id: uuid.UUID, start_utc: datetime, end_utc: datetime) -> Any:  # noqa: ANN401
+    """The agenda predicate: confirmed, not deleted, overlapping `[start_utc, end_utc)`."""
+    return and_(
+        Event.user_id == user_id,
+        Event.status == "confirmed",
+        Event.deleted_at.is_(None),
+        Event.starts_at < end_utc,
+        or_(
+            Event.starts_at >= start_utc, func.coalesce(Event.ends_at, Event.starts_at) > start_utc
+        ),
+    )
+
+
+def own_google_ids(
+    session: Session, user_id: uuid.UUID, start_utc: datetime, end_utc: datetime
+) -> set[str]:
+    """Every id a Google copy of our events of the range can have, no limit (agenda de-duplication).
+
+    Per event: its `google_event_id` (when set) and its own id as hex (the id our push uses, so the
+    copy is recognised even before the push result was stored).
+    """
+    ids: set[str] = set()
+    for event_id, google_id in session.execute(
+        select(Event.id, Event.google_event_id).where(_overlap(user_id, start_utc, end_utc))
+    ):
+        ids.add(event_id.hex)
+        if google_id:
+            ids.add(google_id)
+    return ids
+
+
+def timed_overlaps(
+    session: Session, user_id: uuid.UUID, start_utc: datetime, end_utc: datetime
+) -> list[ClashItem]:
+    """Confirmed timed events that overlap `[start_utc, end_utc)`, by start. Touching ends do not.
+
+    An event without an end lasts 60 absolute minutes (the rule of the Google push).
+    """
+    end_col = func.coalesce(Event.ends_at, Event.starts_at + CLASH_DEFAULT_DURATION)
+    rows = session.execute(
+        select(Event.id, Event.google_event_id, Event.title, Event.starts_at, end_col)
+        .where(
+            Event.user_id == user_id,
+            Event.status == "confirmed",
+            Event.deleted_at.is_(None),
+            Event.all_day.is_(False),
+            Event.starts_at < end_utc,
+            end_col > start_utc,
+        )
+        .order_by(Event.starts_at, Event.id)
+    )
+    return [
+        ClashItem(
+            starts_at=starts,
+            ends_at=ends,
+            title=title,
+            google_ids=frozenset({event_id.hex, *([google_id] if google_id else [])}),
+        )
+        for event_id, google_id, title, starts, ends in rows
+    ]
 
 
 def list_agenda(
@@ -139,15 +202,7 @@ def list_agenda(
     An event without an end counts as a point at its start; one that ends exactly at the start of
     the range is out. All-day events fall out of the same test (start = local midnight).
     """
-    overlap = and_(
-        Event.user_id == user_id,
-        Event.status == "confirmed",
-        Event.deleted_at.is_(None),
-        Event.starts_at < end_utc,
-        or_(
-            Event.starts_at >= start_utc, func.coalesce(Event.ends_at, Event.starts_at) > start_utc
-        ),
-    )
+    overlap = _overlap(user_id, start_utc, end_utc)
     total = session.scalar(select(func.count()).select_from(Event).where(overlap)) or 0
     events = session.scalars(
         select(Event).where(overlap).order_by(Event.starts_at, Event.id).limit(limit)
@@ -181,6 +236,7 @@ def list_agenda(
             organisation=e.organisation,
             prep_items=tuple(prep.get(e.id, [])),
             file_name=files.get(e.id),
+            google_event_id=e.google_event_id,
         )
         for e in events
     ]

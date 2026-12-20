@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 HTTP_TIMEOUT = 20.0
+READ_TIMEOUT = 8.0  # reads: the owner is waiting for the reply
 
 
 class GoogleError(Exception):

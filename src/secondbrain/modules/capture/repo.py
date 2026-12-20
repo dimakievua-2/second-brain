@@ -31,8 +31,13 @@ from secondbrain.db.models import (
 )
 from secondbrain.modules.capture import state
 from secondbrain.modules.events.plan import PlannedReminder
-from secondbrain.modules.events.query import AgendaItem
-from secondbrain.modules.events.repo import list_agenda, save_from_capture
+from secondbrain.modules.events.query import AgendaItem, ClashItem
+from secondbrain.modules.events.repo import (
+    list_agenda,
+    own_google_ids,
+    save_from_capture,
+    timed_overlaps,
+)
 from secondbrain.modules.jobs.store import enqueue
 
 logger = logging.getLogger(__name__)
@@ -125,6 +130,12 @@ class CaptureTx(Protocol):
     def list_agenda(
         self, user_id: uuid.UUID, start_utc: datetime, end_utc: datetime, limit: int
     ) -> tuple[list[AgendaItem], int]: ...
+    def own_google_ids(
+        self, user_id: uuid.UUID, start_utc: datetime, end_utc: datetime
+    ) -> set[str]: ...
+    def timed_overlaps(
+        self, user_id: uuid.UUID, start_utc: datetime, end_utc: datetime
+    ) -> list[ClashItem]: ...
     def record_execution(self, capture_id: uuid.UUID, run: Execution) -> None: ...
     def file_meta(self, message_id: uuid.UUID) -> FileMeta | None: ...
     def file_wait(self, message_id: uuid.UUID) -> bool: ...
@@ -439,6 +450,18 @@ class SqlCaptureTx:
     ) -> tuple[list[AgendaItem], int]:
         """Read-only: the confirmed events of a range, in the same transaction."""
         return list_agenda(self._s, user_id, start_utc, end_utc, limit)
+
+    def own_google_ids(
+        self, user_id: uuid.UUID, start_utc: datetime, end_utc: datetime
+    ) -> set[str]:
+        """Read-only: all Google ids our events of the range can have (no limit)."""
+        return own_google_ids(self._s, user_id, start_utc, end_utc)
+
+    def timed_overlaps(
+        self, user_id: uuid.UUID, start_utc: datetime, end_utc: datetime
+    ) -> list[ClashItem]:
+        """Read-only: confirmed timed events overlapping the window."""
+        return timed_overlaps(self._s, user_id, start_utc, end_utc)
 
     def record_execution(self, capture_id: uuid.UUID, run: Execution) -> None:
         self._s.add(

@@ -303,6 +303,7 @@ def _add_event(
     deleted=False,
     prep=(),
     docs=(),
+    google_event_id=None,
 ):
     """One confirmed capture + event; `prep` = (text, done) pairs, `docs` = (filename, deleted)."""
     with engine.begin() as c:
@@ -323,11 +324,12 @@ def _add_event(
         eid = c.execute(
             text(
                 "INSERT INTO event (capture_id, user_id, title, starts_at, ends_at, all_day,"
-                " status, deleted_at, location)"
-                " VALUES (:c, :u, :t, :s, :e, :a, :st, CASE WHEN :d THEN now() END, 'Somewhere')"
-                " RETURNING id"
+                " status, deleted_at, location, google_event_id)"
+                " VALUES (:c, :u, :t, :s, :e, :a, :st, CASE WHEN :d THEN now() END, 'Somewhere',"
+                " :g) RETURNING id"
             ),
             {
+                "g": google_event_id,
                 "c": cid,
                 "u": user,
                 "t": title,
@@ -434,6 +436,65 @@ def test_agenda_limit_and_total(engine, factory, user):
     items, total = _agenda(factory, user, start, end)
     assert len(items) == 15 and total == 16 and items[0].title == "e00"
     assert _agenda(factory, user, start, end, limit=3)[0][-1].title == "e02"
+
+
+def test_agenda_items_carry_the_google_event_id(engine, factory, user):
+    start, end = _utc(2026, 12, 13, 23), _utc(2026, 12, 20, 23)
+    _add_event(engine, user, "pushed", _utc(2026, 12, 14, 9), google_event_id="gid-1")
+    _add_event(engine, user, "local", _utc(2026, 12, 15, 9))
+    items, _ = _agenda(factory, user, start, end)
+    assert [(i.title, i.google_event_id, i.from_google) for i in items] == [
+        ("pushed", "gid-1", False),
+        ("local", None, False),
+    ]
+
+
+def test_own_google_ids_returns_both_ids_without_a_limit(engine, factory, user):
+    from secondbrain.modules.events.repo import own_google_ids
+
+    start, end = _utc(2026, 12, 13, 23), _utc(2026, 12, 20, 23)
+    pushed = _add_event(engine, user, "pushed", _utc(2026, 12, 14, 9), google_event_id="gid-1")
+    local = _add_event(engine, user, "local", _utc(2026, 12, 15, 9))  # google_event_id NULL (R1)
+    _add_event(
+        engine, user, "cancelled", _utc(2026, 12, 15, 9), status="cancelled", google_event_id="x"
+    )
+    _add_event(engine, user, "deleted", _utc(2026, 12, 15, 9), deleted=True, google_event_id="y")
+    _add_event(engine, user, "outside", _utc(2026, 12, 25, 9), google_event_id="z")
+    for i in range(16):  # more than the agenda limit
+        _add_event(engine, user, f"e{i}", _utc(2026, 12, 16, 9, i))
+    with factory() as s:
+        ids = own_google_ids(s, user, start, end)
+    assert {"gid-1", pushed.hex, local.hex} <= ids
+    assert not ids & {"x", "y", "z"}
+    assert len(ids) == 2 + 1 + 16  # pushed (2) + local + 16 more; the others are filtered
+
+
+def test_timed_overlaps_rules_and_both_ids(engine, factory, user):
+    from secondbrain.modules.events.repo import timed_overlaps
+
+    w_start, w_end = _utc(2026, 12, 15, 9), _utc(2026, 12, 15, 10)
+    inside = _add_event(
+        engine, user, "inside", _utc(2026, 12, 15, 9, 30), _utc(2026, 12, 15, 9, 45),
+        google_event_id="gid-in",
+    )  # fmt: skip
+    no_end = _add_event(engine, user, "no end", _utc(2026, 12, 15, 8, 30))  # 60 min: to 09:30
+    _add_event(engine, user, "no end too early", _utc(2026, 12, 15, 7, 59))  # ends 08:59
+    _add_event(engine, user, "touching after", _utc(2026, 12, 15, 10), _utc(2026, 12, 15, 11))
+    _add_event(engine, user, "touching before", _utc(2026, 12, 15, 8), w_start)
+    _add_event(engine, user, "all day", _utc(2026, 12, 14, 23), all_day=True)
+    _add_event(engine, user, "cancelled", _utc(2026, 12, 15, 9, 10), status="cancelled")
+    _add_event(engine, user, "deleted", _utc(2026, 12, 15, 9, 10), deleted=True)
+    with engine.begin() as c:
+        other = c.execute(
+            text("INSERT INTO app_user (display_name) VALUES ('o') RETURNING id")
+        ).scalar_one()
+    _add_event(engine, other, "not mine", _utc(2026, 12, 15, 9, 10))
+    with factory() as s:
+        found = timed_overlaps(s, user, w_start, w_end)
+    assert [c.title for c in found] == ["no end", "inside"]
+    assert found[0].ends_at == _utc(2026, 12, 15, 9, 30)
+    assert found[0].google_ids == frozenset({no_end.hex})
+    assert found[1].google_ids == frozenset({inside.hex, "gid-in"})
 
 
 def test_agenda_end_to_end_through_the_handler(engine, factory, user):
