@@ -8,8 +8,9 @@
 `capture-stats [--since YYYY-MM-DD]`: counts of drafts by outcome and median time to card.
 `events-backfill [--dry-run]`: events and reminders for confirmed captures without one (counts).
 
-`google-check`: gets a service account token and reads the calendar once; prints one word
-(ok, no_key_file, bad_key_file, calendar_id_missing, token_denied, calendar_not_shared, network).
+`google-check`: gets a service account token and lists one calendar event; prints one word
+(ok, no_key_file, bad_key_file, calendar_id_missing, token_denied, calendar_not_shared,
+no_permission, network).
 `calendar-push-backfill [--dry-run]`: queue Calendar pushes for confirmed future events (counts).
 
 The pairing link is printed to the terminal only (with a QR code). It is never logged.
@@ -299,7 +300,7 @@ def _backfill_from_settings(dry_run: bool) -> int:
 
 
 GOOGLE_KEY_DEFAULT = "/run/sb-secrets/google_service_account.json"
-_CHECK_WORDS = {"no_key_file", "bad_key_file", "calendar_not_shared"}
+_CHECK_WORDS = {"no_key_file", "bad_key_file", "calendar_not_shared", "no_permission"}
 
 
 def _google_settings() -> tuple[str, str]:
@@ -313,8 +314,9 @@ def _google_settings() -> tuple[str, str]:
 def google_check(
     key_file: str, calendar_id: str, *, http: httpx.Client | None = None, out: TextIO
 ) -> int:
-    """Token + one GET of the calendar. Prints exactly one word: ok, no_key_file, bad_key_file,
-    calendar_id_missing, token_denied, calendar_not_shared or network. No secrets."""
+    """Token + one events.list call (one result). Prints exactly one word: ok, no_key_file,
+    bad_key_file, calendar_id_missing, token_denied, calendar_not_shared, no_permission or network.
+    No secrets."""
     from secondbrain.modules.google import calendar, errors, service_account
 
     word = "ok"
@@ -327,7 +329,7 @@ def google_check(
         else:
             key = service_account.read_key_file(key_file)
             tokens = service_account.ServiceAccountTokens(client, key)
-            calendar.CalendarClient(client, tokens).check(cid)
+            calendar.CalendarClient(client, tokens).check(cid)  # events.list, not calendars.get
     except errors.GoogleTemporary:
         word = "network"
     except errors.AuthExpired:
@@ -362,10 +364,13 @@ def calendar_push_backfill(
         if dry_run:
             print(f"dry run, nothing written. {repo.count_backfill(now())} to queue", file=out)
         else:
-            print(f"{repo.enqueue_backfill(now())} queued", file=out)
-            print(
-                "(the backend must have been restarted after the setup to process them)", file=out
-            )
+            queued = repo.enqueue_backfill(now())
+            print(f"{queued} queued", file=out)
+            if queued > 0:
+                print(
+                    "(the backend must have been restarted after the setup to process them)",
+                    file=out,
+                )
     except Exception as exc:  # noqa: BLE001 - class name only
         print(f"backfill failed ({type(exc).__name__})", file=sys.stderr)
         return 1

@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from secondbrain.modules.ai.schema import Extraction
 from secondbrain.modules.ai.when import ResolvedWhen
 from secondbrain.modules.events import texts as events_texts
 from secondbrain.modules.events.plan import PlannedReminder
+from secondbrain.modules.events.query import ClashItem
 
 REPLY_READING = "Got it, reading…"
 REPLY_ACK = "Got it ✓"
@@ -52,6 +54,30 @@ def format_when(resolved: ResolvedWhen) -> str:
     return f"{_day(start)}, {start:%H:%M} – {_day(end)}, {end:%H:%M}"
 
 
+CLASH_SHOWN = 2
+CLASH_TITLE_MAX = 40
+
+
+def _clash_one(item: ClashItem, zone: ZoneInfo) -> str:
+    start, end = item.starts_at.astimezone(zone), item.ends_at.astimezone(zone)
+    head = f"{_day(start)} {start:%H:%M}"
+    span = (
+        f"{head}–{end:%H:%M}" if end.date() == start.date() else f"{head} – {_day(end)} {end:%H:%M}"
+    )
+    title = _one_line(item.title)[:CLASH_TITLE_MAX].rstrip() or _UNTITLED
+    return f"{span} {title}"
+
+
+def clash_line(clashes: Sequence[ClashItem], timezone: str) -> str | None:
+    """`Clash: Tue 22 Dec 10:00–11:00 Dentist; … (+1 more)`; the items arrive sorted by start."""
+    if not clashes:
+        return None
+    zone = ZoneInfo(timezone)
+    shown = "; ".join(_clash_one(c, zone) for c in clashes[:CLASH_SHOWN])
+    extra = len(clashes) - CLASH_SHOWN
+    return f"Clash: {shown}" + (f" (+{extra} more)" if extra > 0 else "")
+
+
 def render_card(
     extraction: Extraction,
     resolved: ResolvedWhen | None,
@@ -63,6 +89,7 @@ def render_card(
     file_name: str | None = None,
     reminders: Sequence[PlannedReminder] | None = None,
     timezone: str = "Europe/Berlin",
+    clash: Sequence[ClashItem] = (),
 ) -> str:
     """The card text. `needs` set (or no `resolved`) replaces the When line by the one question."""
     uncertain = set(extraction.uncertain_fields)
@@ -77,6 +104,9 @@ def render_card(
         lines.append(QUESTION_WHEN)
     else:
         lines.append(mark(f"When: {format_when(resolved)}", "when"))
+        warning = clash_line(clash, timezone)
+        if warning:
+            lines.append(warning)
     if extraction.location:
         lines.append(mark(f"Where: {_one_line(extraction.location)}", "location"))
     items = [_one_line(i) for i in extraction.prep_items if i and i.strip()]

@@ -66,10 +66,27 @@ def _agenda_when(item: AgendaItem, zone: ZoneInfo) -> str:
     return head
 
 
-def agenda_text(rng: Range, items: Sequence[AgendaItem], more: int, timezone: str) -> str:
-    """The answer to "what's planned": a header, then one block per event (Python values only)."""
-    if not items:
-        return f"Nothing planned {rng.phrase}."
+GOOGLE_SUFFIX = " (Google)"
+GOOGLE_FAILED_NOTE = "(Google Calendar not reachable — showing saved events only.)"
+
+
+def agenda_text(
+    rng: Range,
+    items: Sequence[AgendaItem],
+    more: int,
+    timezone: str,
+    *,
+    google_failed: bool = False,
+    more_unknown: bool = False,
+) -> str:
+    """The answer to "what's planned": a header, then one block per event (Python values only).
+
+    `google_failed` adds a last line; `more_unknown` (Google had a second page) turns the last
+    line into `…and more.`. The defaults give the text of an agenda without Google.
+    """
+    note = [GOOGLE_FAILED_NOTE] if google_failed else []
+    if not items and not more_unknown:
+        return "\n".join([f"Nothing planned {rng.phrase}.", *note])
     zone = ZoneInfo(timezone)
     lines = [f"{rng.label}:"]
     for item in items:
@@ -79,15 +96,19 @@ def agenda_text(rng: Range, items: Sequence[AgendaItem], more: int, timezone: st
         )
         if place:
             what = f"{what} · {place}"
+        if item.from_google:
+            what += GOOGLE_SUFFIX
         lines.append(f"{_agenda_when(item, zone)} {what}")
         things = [_one_line(i) for i in item.prep_items if i and i.strip()]
         if things:
             lines.append("  Bring: " + ", ".join(things))
         if item.file_name and item.file_name.strip():
             lines.append(f"  File: {_one_line(item.file_name)[:FILE_NAME_MAX]}")
-    if more > 0:
+    if more_unknown:
+        lines.append("…and more.")
+    elif more > 0:
         lines.append(f"…and {more} more.")
-    return "\n".join(lines)
+    return "\n".join([*lines, *note])
 
 
 def reminder_text(

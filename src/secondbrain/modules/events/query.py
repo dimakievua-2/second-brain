@@ -56,6 +56,19 @@ class AgendaItem:
     organisation: str | None
     prep_items: tuple[str, ...]
     file_name: str | None
+    google_event_id: str | None = None  # own events: the id of their Google copy, if pushed
+    from_google: bool = False  # True = read from Google Calendar, not saved by us
+
+
+@dataclass(frozen=True)
+class ClashItem:
+    """Something planned that overlaps a draft (values only; `title` is not logged)."""
+
+    starts_at: datetime
+    ends_at: datetime
+    title: str
+    # Our own events: the ids a Google copy can have (`google_event_id` and the event id as hex).
+    google_ids: frozenset[str] = frozenset()
 
 
 def day_label(d: date) -> str:

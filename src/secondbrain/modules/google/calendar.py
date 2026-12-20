@@ -16,6 +16,7 @@ import httpx
 
 from secondbrain.modules.google.errors import (
     HTTP_TIMEOUT,
+    READ_TIMEOUT,
     AuthExpired,
     GoogleError,
     GoogleTemporary,
@@ -101,34 +102,166 @@ class InsertResult:
     etag: str | None
 
 
+@dataclass(frozen=True)
+class GoogleEvent:
+    id: str
+    title: str
+    location: str | None
+    starts_at: datetime  # aware, UTC
+    ends_at: datetime  # aware, UTC; exclusive
+    all_day: bool
+    busy: bool
+
+
+@dataclass(frozen=True)
+class ListResult:
+    events: list[GoogleEvent]
+    truncated: bool  # a nextPageToken was present (never followed)
+
+
+NO_TITLE = "(busy)"
+LIST_PAGE_SIZE = 250
+LIST_FIELDS = "items(id,status,summary,location,start,end,transparency),nextPageToken"
+
+
+def _utc_z(value: datetime) -> str:
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_point(raw: object, zone: ZoneInfo) -> tuple[datetime, bool] | None:
+    """One `start`/`end` object -> (aware UTC datetime, all_day), or None when unusable."""
+    if not isinstance(raw, dict):
+        return None
+    stamp = raw.get("dateTime")
+    if isinstance(stamp, str):
+        try:
+            moment = datetime.fromisoformat(stamp)
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            return None
+        return moment.astimezone(UTC), False
+    day = raw.get("date")
+    if isinstance(day, str):
+        try:
+            parsed = datetime.fromisoformat(day)
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=zone).astimezone(UTC), True
+    return None
+
+
+def parse_event(item: object, zone: ZoneInfo) -> GoogleEvent | None:
+    """One `items[]` entry -> GoogleEvent. Pure; a bad or cancelled item gives None."""
+    if not isinstance(item, dict) or item.get("status") == "cancelled":
+        return None
+    event_id = item.get("id")
+    if not isinstance(event_id, str) or not event_id:
+        return None
+    start = _parse_point(item.get("start"), zone)
+    end = _parse_point(item.get("end"), zone)
+    if start is None or end is None or start[1] != end[1]:
+        return None
+    summary = item.get("summary")
+    title = _one_line(summary) if isinstance(summary, str) else ""
+    location = item.get("location")
+    place = _one_line(location) if isinstance(location, str) and location.strip() else None
+    return GoogleEvent(
+        id=event_id,
+        title=title or NO_TITLE,
+        location=place,
+        starts_at=start[0],
+        ends_at=end[0],
+        all_day=start[1],
+        busy=item.get("transparency") != "transparent",
+    )
+
+
 class CalendarClient:
-    def __init__(self, http: httpx.Client, tokens: ServiceAccountTokens) -> None:
+    def __init__(
+        self,
+        http: httpx.Client,
+        tokens: ServiceAccountTokens,
+        timezone: str = "Europe/Berlin",
+    ) -> None:
         self._http = http
         self._tokens = tokens
+        self._zone = ZoneInfo(timezone)
+
+    def _events_get(
+        self, calendar_id: str, params: dict[str, str | int], timeout: float
+    ) -> httpx.Response:
+        """GET events.list; 401 gets one forced refresh, then AuthExpired. Logs the status only."""
+        url = f"{API}/calendars/{quote(calendar_id, safe='')}/events"
+        resp = self._get(url, self._tokens.get(), params, timeout)
+        if resp.status_code == 401:
+            resp = self._get(url, self._tokens.get(force=True), params, timeout)
+        logger.info("calendar list: http %d", resp.status_code)
+        if resp.status_code == 401:
+            raise AuthExpired("unauthorized")
+        return resp
 
     def check(self, calendar_id: str) -> None:
-        """GET the calendar: proves the token works and the calendar is shared. Returns nothing."""
-        url = f"{API}/calendars/{quote(calendar_id, safe='')}"
-        resp = self._get(url, self._tokens.get())
-        if resp.status_code == 401:
-            resp = self._get(url, self._tokens.get(force=True))
-            if resp.status_code == 401:
-                raise AuthExpired("unauthorized")
+        """events.list with one result: proves token, scope and sharing. Returns nothing.
+
+        (`calendars.get` does not accept the `calendar.events` scope, so it is not used.)
+        """
+        resp = self._events_get(calendar_id, {"maxResults": 1, "fields": "kind"}, HTTP_TIMEOUT)
         status = resp.status_code
         if status == 200:
             return
         if status >= 500 or status == 429:
             raise GoogleTemporary(f"http_{status}")
-        if status == 403 and _is_rate_limit(resp):
-            raise GoogleTemporary("rate_limit")
-        if status in (403, 404):
+        if status == 403:
+            if _is_rate_limit(resp):
+                raise GoogleTemporary("rate_limit")
+            raise GoogleError("no_permission")
+        if status == 404:
             raise GoogleError("calendar_not_shared")
         raise GoogleTemporary(f"http_{status}")
 
-    def _get(self, url: str, token: str) -> httpx.Response:
+    def list_events(self, calendar_id: str, start_utc: datetime, end_utc: datetime) -> ListResult:
+        """One page (250) of events overlapping [start_utc, end_utc). Never follows a page token."""
+        params: dict[str, str | int] = {
+            "timeMin": _utc_z(start_utc),
+            "timeMax": _utc_z(end_utc),
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "maxResults": LIST_PAGE_SIZE,
+            "fields": LIST_FIELDS,
+        }
+        resp = self._events_get(calendar_id, params, READ_TIMEOUT)
+        status = resp.status_code
+        if status >= 500 or status == 429:
+            raise GoogleTemporary(f"http_{status}")
+        if status == 403:
+            if _is_rate_limit(resp):
+                raise GoogleTemporary("rate_limit")
+            raise AuthExpired("forbidden")
+        if status != 200:
+            raise GoogleTemporary(f"http_{status}")
+        try:
+            data = resp.json()
+        except ValueError:
+            raise GoogleTemporary("bad_response") from None
+        if not isinstance(data, dict) or not isinstance(data.get("items", []), list):
+            raise GoogleTemporary("bad_response")
+        events = [e for e in (parse_event(i, self._zone) for i in data.get("items", [])) if e]
+        return ListResult(events, truncated=bool(data.get("nextPageToken")))
+
+    def _get(
+        self,
+        url: str,
+        token: str,
+        params: dict[str, str | int] | None = None,
+        timeout: float = HTTP_TIMEOUT,
+    ) -> httpx.Response:
         try:
             return self._http.get(
-                url, headers={"Authorization": f"Bearer {token}"}, timeout=HTTP_TIMEOUT
+                url,
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=timeout,
             )
         except httpx.HTTPError:
             raise GoogleTemporary("network") from None

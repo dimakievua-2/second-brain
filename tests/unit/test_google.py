@@ -391,22 +391,35 @@ def test_insert_403_rate_limit_is_temporary_other_403_is_auth():
         make_client(lambda r: httpx.Response(403, text="nope")).insert("primary", "e", {})
 
 
-def test_check_ok_gets_the_calendar():
+def test_check_ok_uses_events_list_not_calendars_get():
     seen = {}
 
     def api(request):
         seen["method"], seen["path"] = request.method, request.url.raw_path.decode()
-        return httpx.Response(200, json={"id": CAL, "summary": "Private name"})
+        seen["params"] = dict(request.url.params)
+        return httpx.Response(200, json={"kind": "calendar#events"})
 
     assert make_client(api).check(CAL) is None
-    assert seen == {"method": "GET", "path": "/calendar/v3/calendars/owner%40example.org"}
+    assert seen["method"] == "GET"
+    assert seen["path"].startswith("/calendar/v3/calendars/owner%40example.org/events?")
+    assert seen["params"] == {"maxResults": "1", "fields": "kind"}
 
 
-@pytest.mark.parametrize("status", [403, 404])
-def test_check_not_shared(status):
+def test_check_404_is_not_shared():
     with pytest.raises(errors.GoogleError) as exc:
-        make_client(lambda r: httpx.Response(status, json={})).check(CAL)
+        make_client(lambda r: httpx.Response(404, json={})).check(CAL)
     assert exc.value.code == "calendar_not_shared"
+
+
+def test_check_403_insufficient_permissions_is_no_permission():
+    denied = {"error": {"errors": [{"reason": "insufficientPermissions"}]}}
+    with pytest.raises(errors.GoogleError) as exc:
+        make_client(lambda r: httpx.Response(403, json=denied)).check(CAL)
+    assert exc.value.code == "no_permission"
+    assert type(exc.value) is errors.GoogleError
+    with pytest.raises(errors.GoogleError) as exc:
+        make_client(lambda r: httpx.Response(403, text="nope")).check(CAL)
+    assert exc.value.code == "no_permission"
 
 
 def test_check_rate_limit_and_5xx_are_temporary():
@@ -422,6 +435,204 @@ def test_check_401_refreshes_once():
     with pytest.raises(errors.AuthExpired):
         make_client(lambda r: httpx.Response(401), calls).check(CAL)
     assert calls == ["token", "api", "token", "api"]
+
+
+# ---- list_events and the parser ----------------------------------------------------------------
+
+BERLIN = ZoneInfo("Europe/Berlin")
+START = datetime(2026, 12, 22, 0, 0, tzinfo=UTC)
+END = datetime(2026, 12, 23, 0, 0, tzinfo=UTC)
+
+
+def test_list_events_request_params_and_timeout():
+    seen = {}
+
+    def api(request):
+        seen["params"] = dict(request.url.params)
+        seen["path"] = request.url.raw_path.decode()
+        seen["timeout"] = request.extensions["timeout"]
+        return httpx.Response(200, json={"items": []})
+
+    res = make_client(api).list_events(CAL, START, END)
+    assert res.events == [] and res.truncated is False
+    assert seen["path"].startswith("/calendar/v3/calendars/owner%40example.org/events?")
+    assert seen["params"] == {
+        "timeMin": "2026-12-22T00:00:00Z",
+        "timeMax": "2026-12-23T00:00:00Z",
+        "singleEvents": "true",
+        "orderBy": "startTime",
+        "maxResults": "250",
+        "fields": "items(id,status,summary,location,start,end,transparency),nextPageToken",
+    }
+    assert seen["timeout"]["read"] == errors.READ_TIMEOUT == 8.0
+
+
+def test_list_events_params_are_utc_for_aware_non_utc_input():
+    seen = {}
+
+    def api(request):
+        seen["params"] = dict(request.url.params)
+        return httpx.Response(200, json={})
+
+    start = datetime(2026, 12, 22, 1, 0, tzinfo=BERLIN)
+    make_client(api).list_events(CAL, start, start.replace(hour=23))
+    assert seen["params"]["timeMin"] == "2026-12-22T00:00:00Z"
+    assert seen["params"]["timeMax"] == "2026-12-22T22:00:00Z"
+
+
+def test_check_keeps_the_long_timeout():
+    seen = {}
+
+    def api(request):
+        seen["timeout"] = request.extensions["timeout"]
+        return httpx.Response(200, json={})
+
+    make_client(api).check(CAL)
+    assert seen["timeout"]["read"] == errors.HTTP_TIMEOUT
+
+
+def test_list_events_parses_items_and_truncated_flag():
+    items = [
+        {
+            "id": "a1",
+            "summary": "  Dentist \n  visit ",
+            "location": "Main St",
+            "start": {"dateTime": "2026-12-22T10:00:00+01:00"},
+            "end": {"dateTime": "2026-12-22T11:00:00+01:00"},
+        },
+        {"id": "gone", "status": "cancelled", "start": {}, "end": {}},
+        {"id": "b2", "start": {"date": "2026-12-22"}, "end": {"date": "2026-12-23"}},
+    ]
+    res = make_client(
+        lambda r: httpx.Response(200, json={"items": items, "nextPageToken": "x"})
+    ).list_events(CAL, START, END)
+    assert res.truncated is True
+    assert [e.id for e in res.events] == ["a1", "b2"]
+    first = res.events[0]
+    assert first.title == "Dentist visit" and first.location == "Main St"
+    assert first.starts_at == datetime(2026, 12, 22, 9, 0, tzinfo=UTC)
+    assert first.ends_at == datetime(2026, 12, 22, 10, 0, tzinfo=UTC) and not first.all_day
+
+
+def _ev(**kw):
+    base = {
+        "id": "e1",
+        "summary": "X",
+        "start": {"dateTime": "2026-12-22T10:00:00+01:00"},
+        "end": {"dateTime": "2026-12-22T11:00:00+01:00"},
+    }
+    base.update(kw)
+    return base
+
+
+def test_parse_event_all_day_local_midnights_across_dst_week():
+    from secondbrain.modules.google.calendar import parse_event
+
+    winter = parse_event(_ev(start={"date": "2026-03-28"}, end={"date": "2026-03-29"}), BERLIN)
+    assert winter.all_day
+    assert winter.starts_at == datetime(2026, 3, 27, 23, 0, tzinfo=UTC)
+    assert winter.ends_at == datetime(2026, 3, 28, 23, 0, tzinfo=UTC)
+    two = parse_event(_ev(start={"date": "2026-03-29"}, end={"date": "2026-03-31"}), BERLIN)
+    assert two.starts_at == datetime(2026, 3, 28, 23, 0, tzinfo=UTC)  # CET midnight
+    assert two.ends_at == datetime(2026, 3, 30, 22, 0, tzinfo=UTC)  # CEST midnight (23h day)
+
+
+def test_parse_event_no_summary_is_busy_word_and_transparent_is_not_busy():
+    from secondbrain.modules.google.calendar import parse_event
+
+    item = _ev(transparency="transparent")
+    del item["summary"]
+    ev = parse_event(item, BERLIN)
+    assert ev.title == "(busy)" and ev.busy is False
+    assert parse_event(_ev(summary="   "), BERLIN).title == "(busy)"
+    assert parse_event(_ev(), BERLIN).busy is True
+    assert parse_event(_ev(transparency="opaque"), BERLIN).busy is True
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        None,
+        "text",
+        _ev(id=None),
+        _ev(id=5),
+        _ev(id=""),
+        _ev(status="cancelled"),
+        _ev(start=None),
+        _ev(end={}),
+        _ev(start={"dateTime": "2026-12-22T10:00:00"}),  # naive
+        _ev(start={"dateTime": "garbage"}),
+        _ev(start={"date": "garbage"}),
+        _ev(start={"date": "2026-12-22"}),  # mixed all-day / timed
+        _ev(start={"dateTime": 5}),
+    ],
+)
+def test_parse_event_broken_items_are_dropped(item):
+    from secondbrain.modules.google.calendar import parse_event
+
+    assert parse_event(item, BERLIN) is None
+
+
+def test_list_events_one_bad_item_does_not_hide_the_others():
+    items = [{"id": 1}, _ev(id="ok")]
+    res = make_client(lambda r: httpx.Response(200, json={"items": items})).list_events(
+        CAL, START, END
+    )
+    assert [e.id for e in res.events] == ["ok"]
+
+
+@pytest.mark.parametrize("status", [429, 500, 503, 400, 404])
+def test_list_events_status_errors_are_temporary(status):
+    with pytest.raises(errors.GoogleTemporary):
+        make_client(lambda r: httpx.Response(status)).list_events(CAL, START, END)
+
+
+def test_list_events_403_rate_limit_is_temporary_other_403_is_auth():
+    limited = {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}
+    with pytest.raises(errors.GoogleTemporary):
+        make_client(lambda r: httpx.Response(403, json=limited)).list_events(CAL, START, END)
+    with pytest.raises(errors.AuthExpired):
+        make_client(lambda r: httpx.Response(403, json={})).list_events(CAL, START, END)
+
+
+def test_list_events_network_error_and_401_twice():
+    def slow(request):
+        raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(errors.GoogleTemporary):
+        make_client(slow).list_events(CAL, START, END)
+    calls = []
+    with pytest.raises(errors.AuthExpired):
+        make_client(lambda r: httpx.Response(401), calls).list_events(CAL, START, END)
+    assert calls == ["token", "api", "token", "api"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, text="not json"),
+        httpx.Response(200, json=[1]),
+        httpx.Response(200, json={"items": "x"}),
+    ],
+)
+def test_list_events_unusable_200_is_not_an_empty_list(response):
+    with pytest.raises(errors.GoogleTemporary) as exc:
+        make_client(lambda r: response).list_events(CAL, START, END)
+    assert exc.value.code == "bad_response"
+
+
+def test_list_and_check_logs_hold_status_only(caplog):
+    title = "Secret Title Q"
+    items = [_ev(summary=title)]
+    with caplog.at_level(logging.DEBUG):
+        client = make_client(
+            lambda r: httpx.Response(200, json={"items": items, "nextPageToken": "TOKEN9"})
+        )
+        client.list_events(CAL, START, END)
+        client.check(CAL)
+    assert "calendar list: http 200" in caplog.text
+    for secret in (CAL, title, "TOKEN9", "2026-12-22", "timeMin", ACCESS, "/events"):
+        assert secret not in caplog.text
 
 
 # ---- push job ----------------------------------------------------------------------------------
@@ -644,6 +855,18 @@ def test_cli_google_check_all_failure_words(tmp_path, capsys):
             return token_ok(request)
         return httpx.Response(404, json={})
 
+    def no_permission(request):
+        if str(request.url) == sa.TOKEN_URL:
+            return token_ok(request)
+        return httpx.Response(
+            403, json={"error": {"errors": [{"reason": "insufficientPermissions"}]}}
+        )
+
+    def rate_limited(request):
+        if str(request.url) == sa.TOKEN_URL:
+            return token_ok(request)
+        return httpx.Response(403, json={"error": {"errors": [{"reason": "rateLimitExceeded"}]}})
+
     def down(request):
         return httpx.Response(503)
 
@@ -653,6 +876,8 @@ def test_cli_google_check_all_failure_words(tmp_path, capsys):
     cases = [
         (denied, {}, "token_denied"),
         (not_shared, {}, "calendar_not_shared"),
+        (no_permission, {}, "no_permission"),
+        (rate_limited, {}, "network"),
         (down, {}, "network"),
         (offline, {}, "network"),
         (api_ok, {"calendar_id": ""}, "calendar_id_missing"),
@@ -705,7 +930,15 @@ def test_cli_backfill_counts_and_dry_run(tmp_path, capsys):
     )
     assert "3 to queue" in capsys.readouterr().out and repo.enqueued == 0
     assert cli.main(["calendar-push-backfill"], google_files=files, push_repo=repo) == 0
-    assert capsys.readouterr().out.startswith("3 queued") and repo.enqueued == 3
+    out = capsys.readouterr().out
+    assert out.startswith("3 queued") and repo.enqueued == 3
+    assert "backend must have been restarted" in out
+
+
+def test_cli_backfill_hint_only_when_something_was_queued(tmp_path, capsys):
+    files = (write_key(tmp_path), CAL)
+    assert cli.main(["calendar-push-backfill"], google_files=files, push_repo=FakeBackfill(0)) == 0
+    assert capsys.readouterr().out == "0 queued\n"
 
 
 @pytest.mark.parametrize(
@@ -795,6 +1028,58 @@ def test_backfill_query_compiles_with_bound_parameters():
     sql = str(s.stmt.compile(dialect=postgresql.dialect()))
     assert "event.google_event_id IS NULL" in sql and "NOT (EXISTS" in sql
     assert "calendar_push" not in sql  # bound, not interpolated
+
+
+def test_overlap_queries_compile_with_bound_parameters():
+    from sqlalchemy.dialects import postgresql
+
+    from secondbrain.modules.events.repo import own_google_ids, timed_overlaps
+
+    class Session:
+        stmt = None
+
+        def execute(self, stmt):
+            self.stmt = stmt
+            return []
+
+    uid = uuid.uuid4()
+    s = Session()
+    assert own_google_ids(s, uid, START, END) == set()  # type: ignore[arg-type]
+    sql = str(s.stmt.compile(dialect=postgresql.dialect()))
+    assert "event.google_event_id" in sql and "event.deleted_at IS NULL" in sql
+    assert "IS NOT NULL" not in sql  # no NULL filter: the event id is the other id (R1)
+    assert timed_overlaps(s, uid, START, END) == []  # type: ignore[arg-type]
+    sql = str(s.stmt.compile(dialect=postgresql.dialect()))
+    assert "coalesce(event.ends_at" in sql and "event.all_day IS false" in sql
+    assert "event.status" in sql and str(uid) not in sql
+
+
+def test_lazy_calendar_shares_one_client_and_resets_after_auth_loss(tmp_path, monkeypatch):
+    from secondbrain.main import _LazyCalendar
+    from secondbrain.modules.google.calendar import CalendarClient, ListResult
+
+    key_file = tmp_path / "key.json"
+    key_file.write_text(json.dumps(key_data()))
+    outcomes = iter([ListResult([], False), errors.AuthExpired("forbidden"), ListResult([], True)])
+    calls = []
+
+    def fake_list(self, calendar_id, start, end):
+        calls.append(self)
+        out = next(outcomes)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    monkeypatch.setattr(CalendarClient, "list_events", fake_list)
+    lazy = _LazyCalendar(_settings(key_file))
+    lazy.list_events("c", START, END)
+    with pytest.raises(errors.AuthExpired):
+        lazy.list_events("c", START, END)
+    assert lazy.list_events("c", START, END).truncated is True
+    assert calls[1] is calls[0]  # same client until the auth loss
+    assert calls[2] is not calls[0]  # a fresh client afterwards
+    monkeypatch.setattr(CalendarClient, "insert", lambda self, *a: calls.append(self) or "ok")
+    assert lazy.insert("c", "e", {}) == "ok" and calls[3] is calls[2]  # insert shares it
 
 
 # ---- config ------------------------------------------------------------------------------------

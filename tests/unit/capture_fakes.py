@@ -35,6 +35,10 @@ class FakeRepo:
         self.save_calls: list[uuid.UUID] = []
         self.agenda: list = []  # AgendaItem rows the fake "database" returns for any range
         self.agenda_calls: list[tuple] = []
+        self.own_ids: set[str] = set()  # what `own_google_ids` returns for any range
+        self.overlaps: list = []  # ClashItem rows `timed_overlaps` returns for any window
+        self.overlap_calls: list[tuple] = []
+        self.trace: list[str] = []  # tx_open / tx_close (and whatever a fake reader appends)
 
     def add_file(
         self,
@@ -60,7 +64,11 @@ class FakeRepo:
 
     @contextmanager
     def tx(self):
-        yield FakeTx(self)
+        self.trace.append("tx_open")
+        try:
+            yield FakeTx(self)
+        finally:
+            self.trace.append("tx_close")
 
     # helpers for tests
     def status(self, capture_id) -> str:
@@ -215,6 +223,13 @@ class FakeTx:
     def list_agenda(self, user_id, start_utc, end_utc, limit):
         self.r.agenda_calls.append((user_id, start_utc, end_utc, limit))
         return list(self.r.agenda[:limit]), len(self.r.agenda)
+
+    def own_google_ids(self, user_id, start_utc, end_utc):
+        return set(self.r.own_ids)
+
+    def timed_overlaps(self, user_id, start_utc, end_utc):
+        self.r.overlap_calls.append((user_id, start_utc, end_utc))
+        return list(self.r.overlaps)
 
     def record_execution(self, capture_id, run):
         self.r.runs.append((capture_id, run))
